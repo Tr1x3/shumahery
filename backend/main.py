@@ -45,7 +45,7 @@ def single_instance():
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         log.error("Бот уже запущен в другом окне или сессии. Останови ту копию (Ctrl+C) "
-                  "или найди её: pgrep -af 'backend/main.py'")
+                  "или найди её: pgrep -af 'python main.py'")
         sys.exit(ALREADY_RUNNING)
     handle.seek(0)
     handle.truncate()
