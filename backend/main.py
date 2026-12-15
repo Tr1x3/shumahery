@@ -38,14 +38,26 @@ def tailscale_exe() -> str | None:
     return str(win) if win.exists() else None
 
 
-async def _run(*args: str) -> tuple[int, str]:
+async def _run(*args: str, timeout: float = 20, echo: bool = False) -> tuple[int, str]:
+    """Запускает команду. echo=True — сразу печатает её вывод (там может быть ссылка)."""
     proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    lines: list[str] = []
+
+    async def pump():
+        async for raw in proc.stdout:
+            line = raw.decode(errors="ignore").rstrip()
+            lines.append(line)
+            if echo and line.strip():
+                log.info("tailscale: %s", line)
+        await proc.wait()
+
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        await asyncio.wait_for(pump(), timeout=timeout)
     except asyncio.TimeoutError:
         proc.kill()
-        return -1, "timeout"
-    return proc.returncode, out.decode(errors="ignore")
+        await proc.wait()
+        return -1, "\n".join(lines + ["(не дождался ответа)"])
+    return proc.returncode, "\n".join(lines)
 
 
 FUNNEL_PORTS = (443, 8443, 10000)  # Funnel умеет только эти внешние порты
@@ -87,12 +99,15 @@ async def tailscale_funnel(local_port: int) -> str:
         sys.exit("Все порты Funnel (443, 8443, 10000) заняты другими сервисами. Освободи один или задай PUBLIC_URL")
     if port != 443:
         log.info("Порт 443 в Funnel занят другим сервисом — не трогаю его, беру %s", port)
-    code, out = await _run(exe, "funnel", "--bg", f"--https={port}", str(local_port))
+    log.info("Включаю Funnel: https порт %s → 127.0.0.1:%s", port, local_port)
+    # Если Funnel в сети ещё не разрешён, tailscale печатает ссылку и ждёт — даём 3 минуты
+    code, out = await _run(exe, "funnel", "--bg", f"--https={port}", str(local_port), timeout=180, echo=True)
     if code != 0:
-        log.error("Funnel не включился:\n%s", out.strip())
+        log.error("Funnel не включился. Вывод tailscale:\n%s", out.strip() or "(пусто)")
         if "access denied" in out.lower() or "permission" in out.lower():
             sys.exit("Нет прав на Funnel. Выполни один раз: sudo tailscale set --operator=$USER")
-        sys.exit("Включи Funnel по ссылке выше (один раз в админке Tailscale) и запусти снова")
+        sys.exit("Открой ссылку из вывода выше и разреши Funnel (один раз), потом бот перезапустится сам.\n"
+                 f"Можно и вручную: tailscale funnel --bg --https={port} {local_port}")
     return f"https://{dns}" + ("" if port == 443 else f":{port}")
 
 
