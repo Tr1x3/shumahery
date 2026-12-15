@@ -298,3 +298,42 @@ async def test_only_config_admin(env):
     await call(20, "/api/admin/users", expect=403)
     # админу нельзя закрыть доступ
     await call(1, "/api/admin/user", {"id": 1, "status": "blocked"}, expect=400)
+
+
+async def test_driver_week_template(env):
+    db, n, call = env
+    tomorrow = add_days(today(), 1)
+    if tomorrow.weekday() not in config.WORK_DAYS:
+        pytest.skip("завтра выходной")
+    wd, d = tomorrow.weekday(), tomorrow.isoformat()
+    # пассажиру график недоступен
+    await call(20, "/api/driver/week", expect=403)
+    # Арсен по умолчанию ездит всегда, время не задано
+    wk = await call(10, "/api/driver/week")
+    day = next(x for x in wk["days"] if x["weekday"] == wd)
+    assert day["slots"]["to"] == {"active": True, "time": None}
+
+    # обычно в этот день утром едет в 7:45, обратно не едет
+    await call(10, "/api/driver/week", {"weekday": wd, "direction": "to", "active": True, "time": "7:45"})
+    await call(10, "/api/driver/week", {"weekday": wd, "direction": "back", "active": False})
+    sch = await call(20, f"/api/schedule?date={d}")
+    to = next(x for x in sch["directions"][0]["trips"] if x["driver_id"] == 10)
+    back = next(x for x in sch["directions"][1]["trips"] if x["driver_id"] == 10)
+    assert to["time"] == "07:45" and to["status"] == "open"
+    assert back["status"] == "cancelled"
+    r = await call(20, "/api/book", {"driver_id": 10, "date": d, "direction": "back"}, expect=400)
+    assert "не едет" in r["error"]
+
+    # бронь создаёт поездку уже со временем из графика
+    await call(20, "/api/book", {"driver_id": 10, "date": d, "direction": "to"})
+    assert db.find_trip(10, d, "to")["depart_time"] == "07:45"
+    # поездку с людьми смена графика не трогает
+    r = await call(10, "/api/driver/week", {"weekday": wd, "direction": "to", "active": False})
+    assert r["kept"] == 1 and db.find_trip(10, d, "to")["status"] == "open"
+
+    # в отдельный день водитель может всё же поехать
+    await call(10, "/api/trip/reopen", {"date": d, "direction": "back"})
+    await call(21, "/api/book", {"driver_id": 10, "date": d, "direction": "back"})
+
+    await call(10, "/api/driver/week", {"weekday": 9, "direction": "to"}, expect=400)
+    await call(10, "/api/driver/week", {"weekday": wd, "direction": "to", "time": "25:00"}, expect=400)

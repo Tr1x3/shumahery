@@ -1,3 +1,4 @@
+import datetime
 import sqlite3
 import time
 
@@ -27,6 +28,16 @@ CREATE TABLE IF NOT EXISTS driver_settings (
     pay_how            TEXT NOT NULL DEFAULT '',   -- как платить (текст)
     pay_number         TEXT NOT NULL DEFAULT '',   -- номер карты / телефона, копируется в один тап
     pay_url            TEXT NOT NULL DEFAULT ''    -- ссылка на оплату, {amount} заменяется суммой
+);
+
+-- Обычная неделя водителя: в какие дни и во сколько он ездит. Нет строки = ездит, время не задано.
+CREATE TABLE IF NOT EXISTS driver_week (
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    weekday    INTEGER NOT NULL,             -- 0 = понедельник
+    direction  TEXT NOT NULL,                -- to | back
+    active     INTEGER NOT NULL DEFAULT 1,
+    time       TEXT,                         -- HH:MM
+    PRIMARY KEY (user_id, weekday, direction)
 );
 
 CREATE TABLE IF NOT EXISTS trips (
@@ -142,13 +153,22 @@ class DB:
         return self.one("SELECT * FROM trips WHERE driver_id = ? AND date = ? AND direction = ?",
                         driver_id, date, direction)
 
+    def week_slot(self, driver_id: int, weekday: int, direction: str) -> dict:
+        row = self.one("SELECT active, time FROM driver_week WHERE user_id = ? AND weekday = ? AND direction = ?",
+                       driver_id, weekday, direction)
+        return row or {"active": 1, "time": None}
+
+    def slot_for_date(self, driver_id: int, date: str, direction: str) -> dict:
+        return self.week_slot(driver_id, datetime.date.fromisoformat(date).weekday(), direction)
+
     def get_or_create_trip(self, driver_id: int, date: str, direction: str) -> dict:
         trip = self.find_trip(driver_id, date, direction)
         if trip:
             return trip
         seats = self.ensure_driver_settings(driver_id)["seats"]
-        self.run("INSERT INTO trips (driver_id, date, direction, seats) VALUES (?,?,?,?)",
-                 driver_id, date, direction, seats)
+        slot = self.slot_for_date(driver_id, date, direction)
+        self.run("INSERT INTO trips (driver_id, date, direction, seats, depart_time, status) VALUES (?,?,?,?,?,?)",
+                 driver_id, date, direction, seats, slot["time"], "open" if slot["active"] else "cancelled")
         return self.find_trip(driver_id, date, direction)
 
     def passengers(self, trip_id: int) -> list[dict]:

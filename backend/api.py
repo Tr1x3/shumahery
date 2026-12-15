@@ -68,6 +68,19 @@ def _direction(value) -> str:
     return value
 
 
+WEEKDAY_NAMES = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
+
+
+def _time(value) -> str:
+    t = str(value or "").strip()
+    try:
+        hh, mm = t.split(":")
+        assert 0 <= int(hh) < 24 and 0 <= int(mm) < 60
+        return f"{int(hh):02d}:{int(mm):02d}"
+    except (ValueError, AssertionError):
+        raise ApiError("Время в формате ЧЧ:ММ")
+
+
 def horizon(user: dict) -> int:
     """Сколько дней вперёд показывать (водителю — чтобы видел ранние брони админа)."""
     return config.ADMIN_AHEAD_DAYS if (user["is_admin"] or user["is_driver"]) else config.BOOK_AHEAD_DAYS
@@ -109,7 +122,8 @@ class Service:
     def trip_view(self, trip: dict | None, driver: dict, me: dict, d: date, direction: str) -> dict:
         passengers = self.db.passengers(trip["id"]) if trip else []
         seats = trip["seats"] if trip else driver["seats"]
-        status = trip["status"] if trip else "open"
+        slot = None if trip else self.db.week_slot(driver["id"], d.weekday(), direction)
+        status = trip["status"] if trip else ("open" if slot["active"] else "cancelled")
         my_booking = next((p["booking_id"] for p in passengers if p["user_id"] == me["id"]), None)
         is_driver = driver["id"] == me["id"]
         return {
@@ -119,7 +133,7 @@ class Service:
             "car": driver.get("car") or "",
             "direction": direction,
             "date": d.isoformat(),
-            "time": trip["depart_time"] if trip else None,
+            "time": trip["depart_time"] if trip else slot["time"],
             "status": status,
             "seats": seats,
             "taken": len(passengers),
@@ -203,7 +217,7 @@ class Service:
 
         trip = self.db.get_or_create_trip(drv["id"], d.isoformat(), direction)
         if trip["status"] == "cancelled":
-            raise ApiError("Водитель отменил эту поездку")
+            raise ApiError("Водитель в этот раз не едет")
         if trip["status"] == "departed" and not for_other:
             raise ApiError("Машина уже уехала")
         passengers = self.db.passengers(trip["id"])
@@ -278,13 +292,7 @@ class Service:
 
     async def set_time(self, me: dict, body: dict) -> dict:
         trip = self._my_trip(me, body)
-        t = str(body.get("time", "")).strip()
-        try:
-            hh, mm = t.split(":")
-            assert 0 <= int(hh) < 24 and 0 <= int(mm) < 60
-            t = f"{int(hh):02d}:{int(mm):02d}"
-        except (ValueError, AssertionError):
-            raise ApiError("Время в формате ЧЧ:ММ")
+        t = _time(body.get("time"))
         if trip["status"] == "departed":
             raise ApiError("Поездка уже началась")
         self.db.run("UPDATE trips SET depart_time = ?, status = 'open' WHERE id = ?", t, trip["id"])
@@ -441,6 +449,44 @@ class Service:
             s.pop("params", None)
         return {"settings": settings, "unconfirmed": self.unconfirmed(me["id"]), "presets": presets,
                 "settlements": settlements}
+
+    def week(self, me: dict) -> dict:
+        """Обычная неделя водителя: по каждому рабочему дню и направлению — едет ли и во сколько."""
+        if not me["is_driver"]:
+            raise ApiError("Только для водителей", 403)
+        days = []
+        for wd in config.WORK_DAYS:
+            slots = {}
+            for direction in config.DIRECTIONS:
+                s = self.db.week_slot(me["id"], wd, direction)
+                slots[direction] = {"active": bool(s["active"]), "time": s["time"]}
+            days.append({"weekday": wd, "label": WEEKDAY_NAMES[wd], "slots": slots})
+        return {"days": days, "directions": config.DIRECTIONS}
+
+    def save_week(self, me: dict, body: dict) -> dict:
+        """Меняет обычную неделю. Будущие поездки, куда ещё никто не записан, подстраиваются сразу."""
+        if not me["is_driver"]:
+            raise ApiError("Только для водителей", 403)
+        wd = int(body.get("weekday", -1))
+        if wd not in config.WORK_DAYS:
+            raise ApiError("В этот день не ездим")
+        direction = _direction(body.get("direction"))
+        active = 1 if body.get("active", True) else 0
+        t = _time(body["time"]) if body.get("time") else None
+        self.db.run("INSERT INTO driver_week (user_id, weekday, direction, active, time) VALUES (?,?,?,?,?) "
+                    "ON CONFLICT (user_id, weekday, direction) DO UPDATE SET active = excluded.active, time = excluded.time",
+                    me["id"], wd, direction, active, t)
+        kept = 0
+        for trip in self.db.all("SELECT * FROM trips WHERE driver_id = ? AND direction = ? AND date >= ? AND status != 'departed'",
+                                me["id"], direction, today().isoformat()):
+            if parse_date(trip["date"]).weekday() != wd:
+                continue
+            if self.db.passengers(trip["id"]):
+                kept += 1  # там уже люди — меняет сам водитель кнопками в поездке, с рассылкой
+                continue
+            self.db.run("UPDATE trips SET depart_time = ?, status = ? WHERE id = ?",
+                        t, "open" if active else "cancelled", trip["id"])
+        return {"ok": True, "kept": kept, **self.week(me)}
 
     def save_settings(self, me: dict, body: dict) -> dict:
         if not me["is_driver"]:
@@ -736,6 +782,8 @@ def create_app(db: DB, notifier: Notifier, svc: Service | None = None) -> web.Ap
                                                    q.get("to") or add_days(week_start(today()), 6).isoformat()))
     get("/api/driver", lambda me, q: svc.driver_overview(me))
     get("/api/admin/users", lambda me, q: svc.admin_users(me))
+    get("/api/driver/week", lambda me, q: svc.week(me))
+    post("/api/driver/week", svc.save_week)
     post("/api/me", svc.save_me)
     post("/api/book", svc.book, True)
     post("/api/unbook", svc.unbook, True)

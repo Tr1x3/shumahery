@@ -495,6 +495,17 @@ async function renderDriver(root) {
     });
   }
 
+  root.append(section('Мой график'));
+  root.append(h('div', { class: 'note' }, icon('clock'), h('span', {}, 'Обычная неделя: в какие дни ты ездишь и во сколько. Отдельный день меняй прямо в поездке — «Не еду», «Еду», «Время».')));
+  const wk = await api('/api/driver/week');
+  root.append(h('div', { class: 'list week' }, wk.days.map((d) => h('div', { class: 'item' },
+    h('div', { class: 'wday' }, d.label.slice(0, 2)),
+    h('div', { class: 'slots' }, Object.entries(wk.directions).map(([dir, label]) => {
+      const s = d.slots[dir];
+      return h('button', { class: 'slot' + (s.active ? '' : ' off'), onclick: () => editSlot(d, dir, label, s) },
+        h('span', { class: 's' }, label), h('b', {}, s.active ? s.time || 'время?' : 'не еду'));
+    }))))));
+
   root.append(section('Машина и оплата'));
   const f = {
     car: h('input', { value: st.car, placeholder: 'Серый Passat' }),
@@ -514,6 +525,22 @@ async function renderDriver(root) {
     h('button', { class: 'btn primary', onclick: () => act(() => api('/api/driver/settings', {
       car: f.car.value, seats: +f.seats.value, mode: f.mode.value, pay_how: f.pay_how.value, pay_number: f.pay_number.value, pay_url: f.pay_url.value,
     }).then(() => { S.calc = null; return loadMe(); }), 'Сохранено') }, 'Сохранить')));
+}
+
+function editSlot(d, dir, label, s) {
+  const going = h('input', { type: 'checkbox', checked: s.active });
+  const input = h('input', { type: 'time', class: 'huge', value: s.time || (dir === 'to' ? '07:30' : '15:00') });
+  const timeBox = h('div', { class: 'stack' }, input, h('button', { class: 'btn ghost small', onclick: () => { input.value = ''; } }, 'Время пока не знаю'));
+  const sync = () => { timeBox.style.display = going.checked ? '' : 'none'; };
+  going.addEventListener('change', sync); sync();
+  const close = sheet(d.label, label, h('div', { class: 'stack' },
+    switchEl('Еду в этот день', 'Выключи, если обычно не можешь', going),
+    timeBox,
+    h('button', { class: 'btn primary', onclick: () => {
+      close();
+      act(() => api('/api/driver/week', { weekday: d.weekday, direction: dir, active: going.checked, time: going.checked ? input.value : '' }),
+        (r) => (r.kept ? `Сохранено. В ${r.kept} поездк. уже есть люди — их поменяй в самой поездке` : 'Сохранено'));
+    } }, 'Сохранить')));
 }
 
 function calcReceipt(c, body) {
