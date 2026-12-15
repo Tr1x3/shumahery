@@ -94,10 +94,10 @@ GitHub Pages отдаёт только внешний вид приложени�
    start-server.bat        (на Linux: ./start-server.sh)
    ```
    Откроется `backend\.env`. Впиши `BOT_TOKEN` и `ADMIN_IDS` (адрес Pages уже вписан), сохрани и запусти ещё раз.
-4. **Автозапуск** (Windows): `Win+R` → `shell:startup` → ярлык на `start-server.bat`.
+4. **Автозапуск.** Linux: один раз `./install-service.sh` — бот станет службой systemd (работает без терминала, поднимается после перезагрузки, логи: `journalctl -u shumahery -f`). Windows: `Win+R` → `shell:startup` → ярлык на `start-server.bat`.
    Отключи сон сервера в настройках питания.
 
-Обновить сервер = залить изменения на GitHub и перезапустить `start-server`: он сам сделает `git pull`.
+Обновить сервер = залить изменения на GitHub и перезапустить бота (`sudo systemctl restart shumahery`): при старте он сам сделает `git pull`.
 База `backend/data.db` и `.env` живут только на сервере и в git не попадают.
 
 ### 4. Люди
