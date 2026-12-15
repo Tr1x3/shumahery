@@ -21,6 +21,7 @@ if exist "..\.git" git -C .. pull --ff-only
 .venv\Scripts\python -m pip install -q -r requirements.txt
 echo [%date% %time%] Запуск...
 .venv\Scripts\python main.py
+if %errorlevel%==3 (echo Бот уже работает — второй не запускаю. & pause & exit /b)
 echo Бот остановился, перезапуск через 10 секунд (Ctrl+C — выйти)
 timeout /t 10 >nul
 goto loop

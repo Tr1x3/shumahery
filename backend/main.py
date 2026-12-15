@@ -28,6 +28,30 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("main")
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
+LOCK_PATH = Path(__file__).resolve().parent / ".bot.lock"
+ALREADY_RUNNING = 3  # код выхода: копия уже работает, start-server не перезапускает
+
+
+def single_instance():
+    """Держит файловую блокировку, пока процесс жив. Вторая копия бота сразу выходит."""
+    handle = open(LOCK_PATH, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log.error("Бот уже запущен в другом окне или сессии. Останови ту копию (Ctrl+C) "
+                  "или найди её: pgrep -af 'backend/main.py'")
+        sys.exit(ALREADY_RUNNING)
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle  # не закрывать: блокировка живёт, пока открыт файл
 
 
 def tailscale_exe() -> str | None:
@@ -117,6 +141,7 @@ async def main():
     if not config.ADMIN_IDS:
         sys.exit("Заполни ADMIN_IDS в backend/.env — свой Telegram id")
 
+    _lock = single_instance()  # noqa: F841
     db = DB(config.DB_PATH)
     bot = Bot(config.BOT_TOKEN)
     link = AppLink()
@@ -129,7 +154,7 @@ async def main():
         app.router.add_get("/app/", app_index)
         app.router.add_static("/app/", DOCS_DIR)
 
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log=None)  # сканеры интернета не засоряют лог
     await runner.setup()
     port = None
     for candidate in range(config.PORT, config.PORT + 20):

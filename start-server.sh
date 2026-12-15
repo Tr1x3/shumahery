@@ -7,5 +7,6 @@ while true; do
   [ -d ../.git ] && git -C .. pull --ff-only
   .venv/bin/pip install -q -r requirements.txt
   .venv/bin/python main.py
+  if [ $? -eq 3 ]; then echo "Бот уже работает — второй не запускаю."; exit 0; fi
   echo "Бот остановился, перезапуск через 10 с"; sleep 10
 done
