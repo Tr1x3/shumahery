@@ -93,6 +93,13 @@ async def main():
         link.api_url = await tailscale_funnel()
     log.info("Публичный адрес API: %s", link.api_url)
     await set_menu_button(bot, link)
+    try:
+        await bot.set_my_short_description("Арсен и Лёша подвозят общажных в колледж. Бронь мест и счета.")
+        await bot.set_my_description("Шумахеры 🏁\n\nБронируй место в машине, смотри, кто едет и во сколько выезд. "
+                                     "Водитель отмечает «выехал» — тебе приходит сообщение. "
+                                     "В конце недели — счёт с реквизитами.\n\nДоступ только по приглашению: нажми «Старт».")
+    except Exception as e:  # noqa: BLE001
+        log.warning("Не удалось обновить описание бота: %s", e)
 
     me = await bot.get_me()
     log.info("Бот @%s запущен", me.username)

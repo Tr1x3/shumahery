@@ -29,7 +29,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 # только здесь: из приложения их не выдать и не забрать.
 ADMIN_IDS = _int_list(os.environ.get("ADMIN_IDS", ""))
 
-# Адрес мини-приложения на GitHub Pages, например https://name.github.io/vodyatly/
+# Адрес мини-приложения на GitHub Pages, например https://name.github.io/shumahery/
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "").rstrip("/") + "/"
 # Публичный HTTPS-адрес сервера. Пусто — берётся из Tailscale (Funnel включается сам).
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")

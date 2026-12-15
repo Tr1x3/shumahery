@@ -57,7 +57,7 @@ def build_report(driver_name: str, date_from: str, date_to: str, result: dict, l
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm,
                             topMargin=14 * mm, bottomMargin=14 * mm,
-                            title=f"Поездки {driver_name} {date_from}–{date_to}")
+                            title=f"Шумахеры — {driver_name} {date_from}–{date_to}")
     story = [
         Paragraph(f"Поездки у водителя {escape(driver_name)}", h1),
         Paragraph(fmt_period(date_from, date_to), text),

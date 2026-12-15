@@ -109,7 +109,7 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
         role = "водитель" if user["is_driver"] else "пассажир"
         if user["is_admin"]:
             role += ", админ"
-        await message.answer(f"Привет, {user['name']}! Ты — {role}.", reply_markup=kb)
+        await message.answer(f"Привет, {user['name']}! Это «Шумахеры» 🏁 Ты — {role}.", reply_markup=kb)
         hint = ("Кнопка «🚗 Выехал» внизу — одно нажатие, и все получат уведомление. "
                 "Время выезда, пассажиров и расчёт — в приложении." if user["is_driver"]
                 else "Бронируй место, смотри, кто едет, и свои поездки — в приложении.")
@@ -125,7 +125,7 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
             return await welcome(message, user)
         if user["status"] == "blocked":
             return await message.answer("Доступ закрыт.")
-        await message.answer("Заявка отправлена админу. Как только он одобрит — придёт сообщение.")
+        await message.answer("Это «Шумахеры» 🏁 Заявка отправлена админу — как только он пустит, придёт сообщение.")
         if existing and existing["status"] == "pending":
             return  # уже спрашивали
         kb = InlineKeyboardMarkup(inline_keyboard=[[
@@ -136,7 +136,7 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
         uname = f" (@{tg.username})" if tg.username else ""
         for admin in db.all("SELECT id FROM users WHERE is_admin = 1 AND status = 'active'"):
             try:
-                await message.bot.send_message(admin["id"], f"🙋 Просится в приложение: {user['name']}{uname}",
+                await message.bot.send_message(admin["id"], f"🙋 Просится к Шумахерам: {user['name']}{uname}",
                                                reply_markup=kb)
             except TelegramAPIError:
                 pass

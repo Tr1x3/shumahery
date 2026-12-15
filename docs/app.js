@@ -154,11 +154,11 @@ async function renderTrips(root) {
     const first = S.days.find((d) => d.offset >= 0);
     S.date = first ? first.date : S.days[0] && S.days[0].date;
   }
-  if (!S.date) { root.append(pageTop('Поездки', 'Нет дней'), empty('route', 'Ближайших дней для поездок нет')); return; }
+  if (!S.date) { root.append(pageTop('Шумахеры', 'Нет дней'), empty('route', 'Ближайших дней для поездок нет')); return; }
   if (!S.dir) S.dir = S.date === S.me.today && new Date().getHours() >= 13 ? 'back' : 'to';
 
   const sch = await api('/api/schedule?date=' + S.date);
-  root.append(pageTop('Поездки', dayWord(S.date), S.date === S.me.today || dayWord(S.date) === 'Завтра' ? h('div', { class: 'muted sm', style: { paddingBottom: '4px' } }, dateLabel(S.date)) : null));
+  root.append(pageTop('Шумахеры', dayWord(S.date), S.date === S.me.today || dayWord(S.date) === 'Завтра' ? h('div', { class: 'muted sm', style: { paddingBottom: '4px' } }, dateLabel(S.date)) : null));
 
   const strip = h('div', { class: 'days' }, S.days.map((d) => {
     const dt = asDate(d.date);
@@ -616,7 +616,7 @@ function applyTheme() {
 async function boot() {
   applyTheme();
   if (tg) { tg.ready(); tg.expand(); try { tg.disableVerticalSwipes && tg.disableVerticalSwipes(); } catch (_) {} }
-  if (!(tg && tg.initData) && !DEV_USER) return gate('lock', 'Только через Telegram', 'Открой приложение кнопкой «Поездки» в чате с ботом.');
+  if (!(tg && tg.initData) && !DEV_USER) return gate('car', 'Шумахеры', 'Открой приложение кнопкой «Поездки» в чате с ботом.');
   if (!API) return gate('plug', 'Не знаю, где сервер', 'Открой приложение кнопкой в чате с ботом — в ней есть адрес.');
   try { await loadMe(); }
   catch (e) { return gate(e.status === 403 ? 'lock' : 'plug', e.status === 403 ? 'Доступа пока нет' : 'Нет связи с сервером', e.message, e.status !== 403); }
