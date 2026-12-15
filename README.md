@@ -79,7 +79,7 @@ GitHub Pages отдаёт только внешний вид приложени�
 
 ### 2. GitHub Pages
 В репозитории: **Settings → Pages → Branch: `main`, папка `/docs`** → Save.
-Через минуту приложение будет по адресу `https://НИК.github.io/РЕПОЗИТОРИЙ/`.
+Через минуту приложение будет по адресу `https://tr1x3.github.io/vodyatly/`.
 
 ### 3. Сервер (через Tailscale, как ты обычно туда заходишь)
 1. Нужны **Python 3.11+**, **git** и **Tailscale** (уже стоит).
@@ -87,11 +87,11 @@ GitHub Pages отдаёт только внешний вид приложени�
    должен быть атрибут `funnel` для сервера. При первом запуске бот сам даст ссылку, если его нет.
 3. Склонируй репозиторий и запусти:
    ```
-   git clone https://github.com/НИК/РЕПОЗИТОРИЙ.git vodyatly
+   git clone https://github.com/Tr1x3/vodyatly.git
    cd vodyatly
    start-server.bat        (на Linux: ./start-server.sh)
    ```
-   Откроется `backend\.env`. Впиши `BOT_TOKEN`, `ADMIN_IDS`, `WEBAPP_URL`, сохрани и запусти ещё раз.
+   Откроется `backend\.env`. Впиши `BOT_TOKEN` и `ADMIN_IDS` (адрес Pages уже вписан), сохрани и запусти ещё раз.
 4. **Автозапуск** (Windows): `Win+R` → `shell:startup` → ярлык на `start-server.bat`.
    Отключи сон сервера в настройках питания.
 
