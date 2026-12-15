@@ -1,0 +1,755 @@
+"""HTTP API для мини-приложения."""
+from __future__ import annotations
+
+import html
+import json
+import logging
+import time
+from datetime import date
+
+from aiohttp import web
+
+import config
+from auth import validate_init_data
+from calc import calculate, parse_positive
+from db import DB
+from fmt import (add_days, direction_label, fmt_date, fmt_day_word, fmt_period, money, parse_date,
+                 today, week_start)
+from pdf import build_report
+
+log = logging.getLogger("api")
+
+
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+class Notifier:
+    """Интерфейс отправки сообщений. Реальная реализация — в bot.py."""
+
+    async def send(self, user_id: int, text: str, button: bool = True) -> bool:  # pragma: no cover
+        raise NotImplementedError
+
+    async def send_document(self, user_id: int, data: bytes, filename: str, caption: str) -> bool:  # pragma: no cover
+        raise NotImplementedError
+
+    async def send_bill(self, user_id: int, text: str, line_id: int, pay_url: str | None) -> bool:  # pragma: no cover
+        raise NotImplementedError
+
+    async def ask_paid_confirm(self, driver_id: int, text: str, line_id: int) -> bool:  # pragma: no cover
+        raise NotImplementedError
+
+    async def broadcast(self, user_ids, text: str) -> int:
+        sent = 0
+        for uid in dict.fromkeys(user_ids):
+            if await self.send(uid, text):
+                sent += 1
+        return sent
+
+
+# ---------------------------------------------------------------- helpers
+
+def _json(data, status: int = 200) -> web.Response:
+    return web.json_response(data, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+
+def _date(value, field: str = "date") -> date:
+    try:
+        return parse_date(str(value))
+    except (TypeError, ValueError):
+        raise ApiError(f"Неверная дата: {field}")
+
+
+def _direction(value) -> str:
+    if value not in config.DIRECTIONS:
+        raise ApiError("Неверное направление")
+    return value
+
+
+def horizon(user: dict) -> int:
+    """Сколько дней вперёд показывать (водителю — чтобы видел ранние брони админа)."""
+    return config.ADMIN_AHEAD_DAYS if (user["is_admin"] or user["is_driver"]) else config.BOOK_AHEAD_DAYS
+
+
+def book_horizon(user: dict) -> int:
+    """На сколько дней вперёд можно бронировать себе: наперёд — только админ."""
+    return config.ADMIN_AHEAD_DAYS if user["is_admin"] else config.BOOK_AHEAD_DAYS
+
+
+class Service:
+    def __init__(self, db: DB, notifier: Notifier):
+        self.db = db
+        self.n = notifier
+        db.sync_admins(config.ADMIN_IDS)
+
+    # ------------------------------------------------------------ auth
+    def current_user(self, request: web.Request) -> dict:
+        user_id = None
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("tma "):
+            tg_user = validate_init_data(auth[4:], config.BOT_TOKEN)
+            if tg_user:
+                user_id = int(tg_user["id"])
+                existing = self.db.user(user_id)
+                if existing and tg_user.get("username") != existing.get("username"):
+                    self.db.run("UPDATE users SET username = ? WHERE id = ?", tg_user.get("username"), user_id)
+        elif config.DEV_MODE and request.headers.get("X-Dev-User"):
+            user_id = int(request.headers["X-Dev-User"])
+        if user_id is None:
+            raise ApiError("Открой приложение через Telegram-бота", 401)
+        user = self.db.user(user_id)
+        if not user or user["status"] != "active":
+            raise ApiError("Нет доступа. Напиши боту /start и дождись одобрения админа", 403)
+        user["is_admin"] = 1 if user_id in config.ADMIN_IDS else 0
+        return user
+
+    # ------------------------------------------------------------ views
+    def trip_view(self, trip: dict | None, driver: dict, me: dict, d: date, direction: str) -> dict:
+        passengers = self.db.passengers(trip["id"]) if trip else []
+        seats = trip["seats"] if trip else driver["seats"]
+        status = trip["status"] if trip else "open"
+        my_booking = next((p["booking_id"] for p in passengers if p["user_id"] == me["id"]), None)
+        is_driver = driver["id"] == me["id"]
+        return {
+            "trip_id": trip["id"] if trip else None,
+            "driver_id": driver["id"],
+            "driver_name": driver["name"],
+            "car": driver.get("car") or "",
+            "direction": direction,
+            "date": d.isoformat(),
+            "time": trip["depart_time"] if trip else None,
+            "status": status,
+            "seats": seats,
+            "taken": len(passengers),
+            "free": max(seats - len(passengers), 0),
+            "passengers": [
+                {"booking_id": p["booking_id"], "user_id": p["user_id"], "name": p["name"],
+                 "guest": p["user_id"] is None, "me": p["user_id"] == me["id"]}
+                for p in passengers
+            ],
+            "my_booking_id": my_booking,
+            "is_my_trip": is_driver,
+            "can_manage": is_driver or bool(me["is_admin"]),
+        }
+
+    def booking_window(self, me: dict, d: date) -> tuple[bool, str]:
+        t = today()
+        if d.weekday() not in config.WORK_DAYS:
+            return False, "В этот день не ездим"
+        if d < t:
+            return False, "Этот день уже прошёл"
+        limit = add_days(t, book_horizon(me))
+        if d > limit:
+            if config.BOOK_AHEAD_DAYS == 1:
+                return False, "Бронь открывается за день до поездки"
+            return False, f"Бронь открывается за {config.BOOK_AHEAD_DAYS} дн. до поездки"
+        return True, ""
+
+    def schedule(self, me: dict, d: date) -> dict:
+        can_book, reason = self.booking_window(me, d)
+        directions = []
+        for direction, label in config.DIRECTIONS.items():
+            trips = [self.trip_view(self.db.find_trip(drv["id"], d.isoformat(), direction), drv, me, d, direction)
+                     for drv in self.db.drivers()]
+            directions.append({"direction": direction, "label": label, "trips": trips,
+                               "my_booking": any(t["my_booking_id"] for t in trips)})
+        return {"date": d.isoformat(), "title": fmt_day_word(d), "can_book": can_book,
+                "reason": reason, "directions": directions}
+
+    def days(self, me: dict) -> list[dict]:
+        t = today()
+        back = 7 if (me["is_driver"] or me["is_admin"]) else 0
+        out = []
+        for i in range(-back, horizon(me) + 1):
+            d = add_days(t, i)
+            if d.weekday() not in config.WORK_DAYS:
+                continue
+            out.append({"date": d.isoformat(), "label": fmt_date(d), "offset": i,
+                        "bookable": self.booking_window(me, d)[0]})
+        return out
+
+    # ------------------------------------------------------------ booking
+    def _check_can_manage(self, me: dict, trip_driver_id: int):
+        if me["id"] != trip_driver_id and not me["is_admin"]:
+            raise ApiError("Это может только водитель этой машины или админ", 403)
+
+    def _driver(self, driver_id) -> dict:
+        drv = next((x for x in self.db.drivers() if x["id"] == int(driver_id)), None)
+        if not drv:
+            raise ApiError("Водитель не найден")
+        return drv
+
+    async def book(self, me: dict, body: dict) -> dict:
+        drv = self._driver(body.get("driver_id"))
+        d = _date(body.get("date"))
+        direction = _direction(body.get("direction"))
+        target_id = body.get("user_id")
+        guest = (body.get("guest_name") or "").strip()[:40]
+        for_other = bool(guest) or (target_id is not None and int(target_id) != me["id"])
+
+        if for_other:
+            self._check_can_manage(me, drv["id"])
+            if d > add_days(today(), config.ADMIN_AHEAD_DAYS):
+                raise ApiError("Слишком далеко вперёд")
+        else:
+            ok, reason = self.booking_window(me, d)
+            if not ok:
+                raise ApiError(reason)
+            target_id = me["id"]
+            if drv["id"] == me["id"]:
+                raise ApiError("Водителю не надо бронировать место в своей машине 🙂")
+
+        trip = self.db.get_or_create_trip(drv["id"], d.isoformat(), direction)
+        if trip["status"] == "cancelled":
+            raise ApiError("Водитель отменил эту поездку")
+        if trip["status"] == "departed" and not for_other:
+            raise ApiError("Машина уже уехала")
+        passengers = self.db.passengers(trip["id"])
+        if len(passengers) >= trip["seats"]:
+            raise ApiError("Мест нет")
+
+        target = None
+        if not guest:
+            target = self.db.user(int(target_id))
+            if not target or target["status"] != "active":
+                raise ApiError("Пользователь не найден")
+            if target["id"] == drv["id"]:
+                raise ApiError("Водитель и так в машине")
+            clash = self.db.one(
+                "SELECT t.driver_id, u.name FROM bookings b JOIN trips t ON t.id = b.trip_id JOIN users u ON u.id = t.driver_id "
+                "WHERE b.user_id = ? AND t.date = ? AND t.direction = ? AND t.status != 'cancelled'",
+                target["id"], d.isoformat(), direction)
+            if clash:
+                who = "Ты уже записан" if target["id"] == me["id"] else f"{target['name']} уже записан(а)"
+                raise ApiError(f"{who} к {clash['name']} на это направление")
+
+        self.db.run("INSERT INTO bookings (trip_id, user_id, guest_name, booked_by, created_at) VALUES (?,?,?,?,?)",
+                    trip["id"], None if guest else target["id"], guest or None, me["id"], int(time.time()))
+        taken = len(passengers) + 1
+        where = f"{fmt_day_word(d)}, {direction_label(direction).lower()}"
+        if for_other and target:
+            await self.n.send(target["id"], f"✅ {me['name']} записал(а) тебя к {drv['name']}: {where}.")
+        if drv["id"] != me["id"] and d <= add_days(today(), 1):
+            name = guest or target["name"]
+            await self.n.send(drv["id"], f"➕ {name} — {where}. Занято {taken}/{trip['seats']}.", button=True)
+        return {"ok": True}
+
+    async def unbook(self, me: dict, body: dict) -> dict:
+        b = self.db.one("SELECT * FROM bookings WHERE id = ?", int(body.get("booking_id", 0)))
+        if not b:
+            raise ApiError("Бронь не найдена")
+        trip = self.db.trip(b["trip_id"])
+        drv = self.db.user(trip["driver_id"])
+        own = b["user_id"] == me["id"]
+        if not own:
+            self._check_can_manage(me, trip["driver_id"])
+        elif trip["status"] == "departed":
+            raise ApiError("Машина уже уехала — попроси водителя убрать тебя")
+        self.db.run("DELETE FROM bookings WHERE id = ?", b["id"])
+        where = f"{fmt_day_word(trip['date'])}, {direction_label(trip['direction']).lower()}"
+        if own:
+            if parse_date(trip["date"]) <= add_days(today(), 1):
+                await self.n.send(drv["id"], f"➖ {me['name']} отменил(а) бронь: {where}.")
+        elif b["user_id"]:
+            await self.n.send(b["user_id"], f"❌ {me['name']} убрал(а) тебя из поездки к {drv['name']}: {where}.")
+        return {"ok": True}
+
+    # ------------------------------------------------------------ driver trip actions
+    def _my_trip(self, me: dict, body: dict) -> dict:
+        if body.get("trip_id"):
+            trip = self.db.trip(int(body["trip_id"]))
+            if not trip:
+                raise ApiError("Поездка не найдена")
+        else:
+            driver_id = int(body.get("driver_id") or me["id"])
+            self._driver(driver_id)
+            trip = self.db.get_or_create_trip(driver_id, _date(body.get("date")).isoformat(),
+                                              _direction(body.get("direction")))
+        self._check_can_manage(me, trip["driver_id"])
+        return trip
+
+    def _audience(self, trip: dict) -> tuple[list[int], list[int]]:
+        booked = [p["user_id"] for p in self.db.passengers(trip["id"]) if p["user_id"]]
+        everyone = [u["id"] for u in self.db.active_users()
+                    if u["notify"] == "all" and u["id"] != trip["driver_id"] and u["id"] not in booked]
+        return booked, everyone
+
+    async def set_time(self, me: dict, body: dict) -> dict:
+        trip = self._my_trip(me, body)
+        t = str(body.get("time", "")).strip()
+        try:
+            hh, mm = t.split(":")
+            assert 0 <= int(hh) < 24 and 0 <= int(mm) < 60
+            t = f"{int(hh):02d}:{int(mm):02d}"
+        except (ValueError, AssertionError):
+            raise ApiError("Время в формате ЧЧ:ММ")
+        if trip["status"] == "departed":
+            raise ApiError("Поездка уже началась")
+        self.db.run("UPDATE trips SET depart_time = ?, status = 'open' WHERE id = ?", t, trip["id"])
+        trip = self.db.trip(trip["id"])
+        drv = self.db.user(trip["driver_id"])
+        free = trip["seats"] - len(self.db.passengers(trip["id"]))
+        where = f"{fmt_day_word(trip['date'])} — {direction_label(trip['direction']).lower()}"
+        text = f"🕒 {drv['name']}: {where}, выезд в {t}. Свободно мест: {max(free, 0)} из {trip['seats']}."
+        sent = 0
+        if body.get("notify", True):
+            booked, others = self._audience(trip)
+            sent += await self.n.broadcast(booked, text + "\nТы в списке 👍")
+            sent += await self.n.broadcast(others, text)
+        return {"ok": True, "notified": sent}
+
+    async def depart(self, me: dict, body: dict) -> dict:
+        trip = self._my_trip(me, body)
+        if trip["status"] == "departed":
+            raise ApiError("Уже отмечено, что машина выехала")
+        if trip["status"] == "cancelled":
+            raise ApiError("Поездка отменена")
+        return await self.mark_departed(trip)
+
+    async def mark_departed(self, trip: dict, notify: bool = True) -> dict:
+        self.db.run("UPDATE trips SET status = 'departed', departed_at = ? WHERE id = ?", int(time.time()), trip["id"])
+        drv = self.db.user(trip["driver_id"])
+        sent = 0
+        if notify:
+            label = direction_label(trip["direction"]).lower()
+            booked, others = self._audience(trip)
+            sent += await self.n.broadcast(booked, f"🚗 {drv['name']} выехал(а) {label}! Ты в списке — выходи 🏃")
+            sent += await self.n.broadcast(others, f"🚗 {drv['name']} выехал(а) {label}.")
+        return {"ok": True, "notified": sent}
+
+    async def cancel(self, me: dict, body: dict) -> dict:
+        trip = self._my_trip(me, body)
+        if trip["status"] == "departed" and parse_date(trip["date"]) >= today():
+            raise ApiError("Поездка уже началась")
+        self.db.run("UPDATE trips SET status = 'cancelled' WHERE id = ?", trip["id"])
+        drv = self.db.user(trip["driver_id"])
+        reason = (body.get("reason") or "").strip()[:200]
+        if parse_date(trip["date"]) >= today():
+            booked, _ = self._audience(trip)
+            text = (f"⛔ {drv['name']} не едет {fmt_day_word(trip['date'])} "
+                    f"({direction_label(trip['direction']).lower()}).") + (f"\n{reason}" if reason else "")
+            await self.n.broadcast(booked, text + "\nТвоя бронь на эту поездку не действует — посмотри другие варианты.")
+        return {"ok": True}
+
+    async def reopen(self, me: dict, body: dict) -> dict:
+        trip = self._my_trip(me, body)
+        self.db.run("UPDATE trips SET status = 'open', departed_at = NULL WHERE id = ?", trip["id"])
+        return {"ok": True}
+
+    async def confirm(self, me: dict, body: dict) -> dict:
+        trip = self._my_trip(me, body)
+        if body.get("happened"):
+            await self.mark_departed(trip, notify=False)
+        else:
+            self.db.run("UPDATE trips SET status = 'cancelled' WHERE id = ?", trip["id"])
+        return {"ok": True}
+
+    async def set_seats(self, me: dict, body: dict) -> dict:
+        trip = self._my_trip(me, body)
+        seats = int(body.get("seats", 0))
+        taken = len(self.db.passengers(trip["id"]))
+        if not 1 <= seats <= 8:
+            raise ApiError("Мест от 1 до 8")
+        if seats < taken:
+            raise ApiError(f"Уже записано {taken} — сначала убери кого-нибудь")
+        self.db.run("UPDATE trips SET seats = ? WHERE id = ?", seats, trip["id"])
+        return {"ok": True}
+
+    # ------------------------------------------------------------ rides & money
+    def legs(self, driver_id: int, a: str, b: str) -> list[dict]:
+        trips = self.db.all("SELECT * FROM trips WHERE driver_id = ? AND date BETWEEN ? AND ? AND status = 'departed' "
+                            "ORDER BY date, CASE direction WHEN 'to' THEN 0 ELSE 1 END", driver_id, a, b)
+        out = []
+        for t in trips:
+            pas = [{"key": f"u{p['user_id']}" if p["user_id"] else "g:" + p["name"].strip().lower(),
+                    "user_id": p["user_id"], "name": p["name"]} for p in self.db.passengers(t["id"])]
+            out.append({"date": t["date"], "direction": t["direction"], "passengers": pas, "trip_id": t["id"]})
+        return out
+
+    def unconfirmed(self, driver_id: int, a: str | None = None, b: str | None = None) -> list[dict]:
+        end = min(b, add_days(today(), -1).isoformat()) if b else add_days(today(), -1).isoformat()
+        rows = self.db.all("SELECT * FROM trips WHERE driver_id = ? AND status = 'open' AND date <= ? AND date >= ? "
+                           "ORDER BY date, CASE direction WHEN 'to' THEN 0 ELSE 1 END", driver_id, end, a or "0000")
+        out = []
+        for t in rows:
+            pas = self.db.passengers(t["id"])
+            if not pas and not t["depart_time"]:
+                continue  # пустая заготовка — никто не записывался, не о чем спрашивать
+            out.append({"trip_id": t["id"], "date": t["date"], "label": fmt_date(t["date"]),
+                        "direction": t["direction"], "time": t["depart_time"],
+                        "passengers": [p["name"] for p in pas]})
+        return out
+
+    def cabinet(self, me: dict, a: str, b: str) -> dict:
+        rows = self.db.all(
+            "SELECT t.*, u.name AS driver_name FROM bookings bk JOIN trips t ON t.id = bk.trip_id "
+            "JOIN users u ON u.id = t.driver_id WHERE bk.user_id = ? AND t.date BETWEEN ? AND ? "
+            "ORDER BY t.date, CASE t.direction WHEN 'to' THEN 0 ELSE 1 END", me["id"], a, b)
+        by_driver: dict[int, dict] = {}
+        for t in rows:
+            g = by_driver.setdefault(t["driver_id"], {"driver_id": t["driver_id"], "driver_name": t["driver_name"],
+                                                      "rides": [], "count": 0, "estimate_cents": None})
+            g["rides"].append({"date": t["date"], "label": fmt_date(t["date"]), "direction": t["direction"],
+                               "time": t["depart_time"], "status": t["status"]})
+            if t["status"] == "departed":
+                g["count"] += 1
+        for g in by_driver.values():
+            settings = self.db.ensure_driver_settings(g["driver_id"])
+            g["mode"] = settings["mode"]
+            try:
+                res = calculate(self.legs(g["driver_id"], a, b), settings)
+                mine = next((p for p in res["people"] if p["user_id"] == me["id"]), None)
+                g["estimate_cents"] = mine["cents"] if mine else 0
+            except ValueError:
+                g["estimate_cents"] = None  # у «топливного» водителя ещё нет цифр пробега/цены
+        bills = self.db.all(
+            "SELECT l.id, l.rides, l.cents, l.paid, s.date_from, s.date_to, s.created_at, s.driver_id, u.name AS driver_name "
+            "FROM settlement_lines l JOIN settlements s ON s.id = l.settlement_id JOIN users u ON u.id = s.driver_id "
+            "WHERE l.user_id = ? ORDER BY s.created_at DESC LIMIT 30", me["id"])
+        for bill in bills:
+            bill["period"] = fmt_period(bill["date_from"], bill["date_to"])
+            pay = self.db.ensure_driver_settings(bill["driver_id"])
+            bill["pay_how"], bill["pay_number"] = pay["pay_how"], pay["pay_number"]
+            bill["pay_url"] = pay_link(pay, bill["cents"])
+            bill["amount"] = amount_plain(bill["cents"]).replace(".", ",")
+        return {"from": a, "to": b, "drivers": list(by_driver.values()), "bills": bills,
+                "total_rides": sum(g["count"] for g in by_driver.values())}
+
+    def driver_overview(self, me: dict) -> dict:
+        if not me["is_driver"]:
+            raise ApiError("Только для водителей", 403)
+        settings = self.db.ensure_driver_settings(me["id"])
+        last = self.db.one("SELECT date_to FROM settlements WHERE driver_id = ? ORDER BY date_to DESC LIMIT 1", me["id"])
+        t = today()
+        ws = week_start(t)
+        presets = [
+            {"id": "this_week", "label": "Эта неделя", "from": ws.isoformat(), "to": add_days(ws, 6).isoformat()},
+            {"id": "last_week", "label": "Прошлая неделя", "from": add_days(ws, -7).isoformat(),
+             "to": add_days(ws, -1).isoformat()},
+        ]
+        if last:
+            presets.insert(0, {"id": "since_last", "label": "С прошлого расчёта",
+                               "from": add_days(parse_date(last["date_to"]), 1).isoformat(), "to": t.isoformat()})
+        settlements = self.db.all("SELECT * FROM settlements WHERE driver_id = ? ORDER BY created_at DESC LIMIT 12",
+                                  me["id"])
+        for s in settlements:
+            s["period"] = fmt_period(s["date_from"], s["date_to"])
+            s["lines"] = self.db.all("SELECT id, user_id, name, rides, cents, paid FROM settlement_lines "
+                                     "WHERE settlement_id = ? ORDER BY name", s["id"])
+            s.pop("params", None)
+        return {"settings": settings, "unconfirmed": self.unconfirmed(me["id"]), "presets": presets,
+                "settlements": settlements}
+
+    def save_settings(self, me: dict, body: dict) -> dict:
+        if not me["is_driver"]:
+            raise ApiError("Только для водителей", 403)
+        s = self.db.ensure_driver_settings(me["id"])
+        if "mode" in body:
+            if body["mode"] not in ("per_day", "fuel"):
+                raise ApiError("Неверный способ расчёта")
+            s["mode"] = body["mode"]
+        if "seats" in body:
+            s["seats"] = max(1, min(8, int(body["seats"])))
+        if "car" in body:
+            s["car"] = str(body["car"])[:40]
+        if "daily_cost" in body:
+            v = parse_positive(body["daily_cost"], 10000)
+            if v is None:
+                raise ApiError("Цена дня — число больше нуля")
+            s["daily_cost_cents"] = int(v * 100)
+        for flag in ("driver_counts_self", "driver_pays"):
+            if flag in body:
+                s[flag] = 1 if body[flag] else 0
+        for f in ("distance", "rate", "price"):
+            if f in body:
+                s[f] = str(body[f]).strip()[:12]
+        if "pay_how" in body:
+            s["pay_how"] = str(body["pay_how"]).strip()[:200]
+        if "pay_number" in body:
+            s["pay_number"] = str(body["pay_number"]).strip()[:40]
+        if "pay_url" in body:
+            url = str(body["pay_url"]).strip()[:500]
+            if url and not url.startswith("https://"):
+                raise ApiError("Ссылка на оплату должна начинаться с https://")
+            s["pay_url"] = url
+        self.db.run("UPDATE driver_settings SET car=?, seats=?, mode=?, daily_cost_cents=?, driver_counts_self=?, "
+                    "distance=?, rate=?, price=?, driver_pays=?, pay_how=?, pay_number=?, pay_url=? WHERE user_id=?",
+                    s["car"], s["seats"], s["mode"], s["daily_cost_cents"], s["driver_counts_self"],
+                    s["distance"], s["rate"], s["price"], s["driver_pays"], s["pay_how"], s["pay_number"],
+                    s["pay_url"], me["id"])
+        return {"ok": True, "settings": s}
+
+    def _calc(self, me: dict, body: dict) -> tuple[dict, list[dict], str, str, dict]:
+        if not me["is_driver"]:
+            raise ApiError("Только для водителей", 403)
+        a, b = _date(body.get("from"), "from"), _date(body.get("to"), "to")
+        if a > b:
+            raise ApiError("Начало периода позже конца")
+        params = body.get("params") or {}
+        if "daily_cost" in params:
+            v = parse_positive(params.pop("daily_cost"), 10000)
+            if v is None:
+                raise ApiError("Цена дня — число больше нуля")
+            params["daily_cost_cents"] = int(v * 100)
+        settings = self.db.ensure_driver_settings(me["id"])
+        legs = self.legs(me["id"], a.isoformat(), b.isoformat())
+        if not legs:
+            raise ApiError("За этот период нет состоявшихся поездок")
+        try:
+            result = calculate(legs, settings, params)
+        except ValueError as e:
+            raise ApiError(str(e))
+        return result, legs, a.isoformat(), b.isoformat(), params
+
+    def calc_preview(self, me: dict, body: dict) -> dict:
+        result, legs, a, b, _ = self._calc(me, body)
+        result["unconfirmed"] = len(self.unconfirmed(me["id"], a, b))
+        overlap = self.db.all("SELECT date_from, date_to FROM settlements WHERE driver_id = ? AND date_from <= ? "
+                              "AND date_to >= ? ORDER BY date_from", me["id"], b, a)
+        result["overlap"] = [fmt_period(o["date_from"], o["date_to"]) for o in overlap]
+        result["period"] = fmt_period(a, b)
+        for p in result["people"]:
+            p["money"] = money(p["cents"])
+        return result
+
+    def _pdf(self, me: dict, result: dict, legs: list[dict], a: str, b: str) -> bytes:
+        return build_report(me["name"], a, b, result, legs)
+
+    async def calc_pdf(self, me: dict, body: dict) -> dict:
+        result, legs, a, b, _ = self._calc(me, body)
+        data = self._pdf(me, result, legs, a, b)
+        ok = await self.n.send_document(me["id"], data, f"poezdki_{a}_{b}.pdf",
+                                        f"📄 Поездки за {fmt_period(a, b)}")
+        return {"ok": ok}
+
+    async def calc_send(self, me: dict, body: dict) -> dict:
+        result, legs, a, b, params = self._calc(me, body)
+        # запоминаем цифры, чтобы в следующий раз подставить
+        save = {k: params[k] for k in ("distance", "rate", "price", "driver_pays", "driver_counts_self") if k in params}
+        if "daily_cost_cents" in params:
+            save["daily_cost"] = str(params["daily_cost_cents"] / 100)
+        if save:
+            self.save_settings(me, save)
+        sid = self.db.run("INSERT INTO settlements (driver_id, date_from, date_to, mode, params, total_cents, driver_cents, "
+                          "created_at) VALUES (?,?,?,?,?,?,?,?)", me["id"], a, b, result["mode"],
+                          json.dumps(params, ensure_ascii=False), result["total_cents"], result["driver_cents"],
+                          int(time.time()))
+        pay = self.db.ensure_driver_settings(me["id"])
+        sent = 0
+        for p in result["people"]:
+            line_id = self.db.run("INSERT INTO settlement_lines (settlement_id, user_id, name, rides, cents, details) "
+                                  "VALUES (?,?,?,?,?,?)", sid, p["user_id"], p["name"], p["ride_count"], p["cents"],
+                                  json.dumps(p["rides"], ensure_ascii=False))
+            if p["user_id"] and p["cents"] > 0:
+                if await self.n.send_bill(p["user_id"], bill_text(me["name"], a, b, p, result, pay), line_id,
+                                          pay_link(pay, p["cents"])):
+                    sent += 1
+        data = self._pdf(me, result, legs, a, b)
+        await self.n.send_document(me["id"], data, f"poezdki_{a}_{b}.pdf",
+                                   f"📄 Расчёт за {fmt_period(a, b)}. Счета отправлены: {sent}.")
+        return {"ok": True, "sent": sent, "settlement_id": sid}
+
+    def set_paid(self, me: dict, body: dict) -> dict:
+        line = self.db.one("SELECT l.*, s.driver_id FROM settlement_lines l JOIN settlements s ON s.id = l.settlement_id "
+                           "WHERE l.id = ?", int(body.get("line_id", 0)))
+        if not line:
+            raise ApiError("Строка не найдена")
+        self._check_can_manage(me, line["driver_id"])
+        self.db.run("UPDATE settlement_lines SET paid = ? WHERE id = ?", 1 if body.get("paid") else 0, line["id"])
+        return {"ok": True}
+
+    async def claim_paid(self, me: dict, body: dict) -> dict:
+        line = self.db.one("SELECT l.*, s.driver_id, s.date_from, s.date_to FROM settlement_lines l "
+                           "JOIN settlements s ON s.id = l.settlement_id WHERE l.id = ?", int(body.get("line_id", 0)))
+        if not line or line["user_id"] != me["id"]:
+            raise ApiError("Счёт не найден")
+        if line["paid"]:
+            return {"ok": True, "already": True}
+        await self.n.ask_paid_confirm(
+            line["driver_id"],
+            f"💸 {me['name']} пишет, что оплатил(а) {money(line['cents'])} за {fmt_period(line['date_from'], line['date_to'])}.",
+            line["id"])
+        return {"ok": True}
+
+    # ------------------------------------------------------------ admin
+    def _admin(self, me: dict):
+        if not me["is_admin"]:
+            raise ApiError("Только для админа", 403)
+
+    def admin_users(self, me: dict) -> dict:
+        self._admin(me)
+        return {"users": self.db.all("SELECT id, name, username, status, is_admin, is_driver, created_at FROM users "
+                                     "ORDER BY status = 'pending' DESC, name")}
+
+    async def admin_update(self, me: dict, body: dict) -> dict:
+        self._admin(me)
+        uid = int(body.get("id", 0))
+        user = self.db.user(uid)
+        if not user:
+            raise ApiError("Пользователь не найден")
+        if "is_admin" in body:
+            raise ApiError("Права админа задаются только в настройках сервера")
+        if uid in config.ADMIN_IDS and body.get("status") in ("blocked", "pending"):
+            raise ApiError("Админу доступ не закрывается")
+        if "name" in body:
+            name = str(body["name"]).strip()[:40]
+            if name:
+                self.db.run("UPDATE users SET name = ? WHERE id = ?", name, uid)
+        if "is_driver" in body:
+            self.db.run("UPDATE users SET is_driver = ? WHERE id = ?", 1 if body["is_driver"] else 0, uid)
+            if body["is_driver"]:
+                self.db.ensure_driver_settings(uid)
+        if body.get("status") in ("active", "blocked", "pending"):
+            self.db.run("UPDATE users SET status = ? WHERE id = ?", body["status"], uid)
+            if body["status"] == "active" and user["status"] != "active":
+                await self.n.send(uid, "🎉 Доступ открыт! Жми кнопку ниже, чтобы бронировать место в машине.")
+        return {"ok": True, "user": self.db.user(uid)}
+
+    def me(self, me: dict) -> dict:
+        return {
+            "user": me,
+            "today": today().isoformat(),
+            "directions": config.DIRECTIONS,
+            "currency": config.CURRENCY,
+            "book_ahead": config.BOOK_AHEAD_DAYS,
+            "admin_ahead": config.ADMIN_AHEAD_DAYS,
+            "drivers": [{"id": d["id"], "name": d["name"], "car": d["car"]} for d in self.db.drivers()],
+            "users": [{"id": u["id"], "name": u["name"]} for u in self.db.active_users()]
+            if (me["is_driver"] or me["is_admin"]) else [],
+            "week": {"from": week_start(today()).isoformat(), "to": add_days(week_start(today()), 6).isoformat()},
+        }
+
+    def save_me(self, me: dict, body: dict) -> dict:
+        if body.get("notify") in ("all", "mine"):
+            self.db.run("UPDATE users SET notify = ? WHERE id = ?", body["notify"], me["id"])
+        if "name" in body and str(body["name"]).strip():
+            self.db.run("UPDATE users SET name = ? WHERE id = ?", str(body["name"]).strip()[:40], me["id"])
+        return {"ok": True, "user": self.db.user(me["id"])}
+
+
+def amount_plain(cents: int) -> str:
+    return f"{cents // 100}.{cents % 100:02d}"
+
+
+def pay_link(pay: dict, cents: int) -> str | None:
+    url = (pay or {}).get("pay_url") or ""
+    if not url:
+        return None
+    a = amount_plain(cents)
+    return url.replace("{amount}", a).replace("{amount_comma}", a.replace(".", ","))
+
+
+def pay_block(pay: dict, cents: int) -> list[str]:
+    """Реквизиты в HTML: номер и сумма в <code> — в Telegram копируются одним нажатием."""
+    if not pay or not (pay.get("pay_how") or pay.get("pay_number")):
+        return []
+    out = ["", "💳 <b>Как оплатить</b>"]
+    if pay.get("pay_how"):
+        out.append(html.escape(pay["pay_how"]))
+    if pay.get("pay_number"):
+        out.append(f"Номер: <code>{html.escape(pay['pay_number'])}</code>")
+    out.append(f"Сумма: <code>{amount_plain(cents).replace('.', ',')}</code>")
+    out.append("<i>Нажми на номер или сумму — скопируется.</i>")
+    return out
+
+
+def bill_text(driver_name: str, a: str, b: str, person: dict, result: dict, pay: dict | None = None) -> str:
+    lines = [f"🧾 <b>Счёт от {html.escape(driver_name)}</b> за {fmt_period(a, b)}",
+             f"Поездок: {person['ride_count']}",
+             f"К оплате: <b>{money(person['cents'])}</b>"]
+    lines += pay_block(pay, person["cents"])
+    lines.append("")
+    days: dict[str, list[str]] = {}
+    for r in person["rides"]:
+        days.setdefault(r["date"], []).append(direction_label(r["direction"]).lower())
+    for d, dirs in days.items():
+        lines.append(f"• {fmt_date(d)}: {', '.join(dirs)}")
+    if result["mode"] == "per_day":
+        lines.append(f"\nДень стоит {money(result['daily_cost_cents'])}, делится на все поездки дня.")
+    else:
+        lines.append(f"\nТопливо: {result['distance']} км × {result['rate']} л/100 × {result['price']} = "
+                     f"{money(result['total_cents'])}, поровну на {result['legs']} поездок.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- aiohttp app
+
+def create_app(db: DB, notifier: Notifier, svc: Service | None = None) -> web.Application:
+    svc = svc or Service(db, notifier)
+
+    @web.middleware
+    async def middleware(request: web.Request, handler):
+        if request.method == "OPTIONS":
+            resp = web.Response()
+        else:
+            try:
+                resp = await handler(request)
+            except ApiError as e:
+                resp = _json({"error": str(e)}, e.status)
+            except web.HTTPException:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("API error")
+                resp = _json({"error": "Ошибка на сервере"}, 500)
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Dev-User"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        return resp
+
+    app = web.Application(middlewares=[middleware])
+
+    async def body(request) -> dict:
+        try:
+            data = await request.json()
+        except Exception:  # noqa: BLE001
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def get(path, fn):
+        async def handler(request):
+            me = svc.current_user(request)
+            return _json(fn(me, request.query))
+        app.router.add_get(path, handler)
+
+    def post(path, fn, is_async=False):
+        async def handler(request):
+            me = svc.current_user(request)
+            data = await body(request)
+            res = await fn(me, data) if is_async else fn(me, data)
+            return _json(res)
+        app.router.add_post(path, handler)
+
+    async def health(_):
+        return _json({"ok": True})
+
+    async def options(_):
+        return web.Response()
+
+    app.router.add_get("/api/health", health)
+    app.router.add_route("OPTIONS", "/api/{tail:.*}", options)
+    get("/api/me", lambda me, q: svc.me(me))
+    get("/api/days", lambda me, q: {"days": svc.days(me)})
+    get("/api/schedule", lambda me, q: svc.schedule(me, _date(q.get("date") or today().isoformat())))
+    get("/api/cabinet", lambda me, q: svc.cabinet(me, q.get("from") or week_start(today()).isoformat(),
+                                                   q.get("to") or add_days(week_start(today()), 6).isoformat()))
+    get("/api/driver", lambda me, q: svc.driver_overview(me))
+    get("/api/admin/users", lambda me, q: svc.admin_users(me))
+    post("/api/me", svc.save_me)
+    post("/api/book", svc.book, True)
+    post("/api/unbook", svc.unbook, True)
+    post("/api/trip/time", svc.set_time, True)
+    post("/api/trip/depart", svc.depart, True)
+    post("/api/trip/cancel", svc.cancel, True)
+    post("/api/trip/reopen", svc.reopen, True)
+    post("/api/trip/confirm", svc.confirm, True)
+    post("/api/trip/seats", svc.set_seats, True)
+    post("/api/driver/settings", svc.save_settings)
+    post("/api/driver/calc", svc.calc_preview)
+    post("/api/driver/pdf", svc.calc_pdf, True)
+    post("/api/driver/send", svc.calc_send, True)
+    post("/api/driver/paid", svc.set_paid)
+    post("/api/bill/claim", svc.claim_paid, True)
+    post("/api/admin/user", svc.admin_update, True)
+    return app

@@ -1,0 +1,8 @@
+backend/.env
+backend/*.db
+backend/*.db-*
+backend/.venv/
+backend/*.pdf
+__pycache__/
+.pytest_cache/
+*.apk

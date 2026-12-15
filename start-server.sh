@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Запуск на Linux/macOS: ./start-server.sh  (перед каждым стартом — git pull)
+cd "$(dirname "$0")/backend" || exit 1
+if [ ! -f .env ]; then cp .env.example .env; echo "Заполни backend/.env и запусти снова"; exit 1; fi
+[ -x .venv/bin/python ] || python3 -m venv .venv || exit 1
+while true; do
+  [ -d ../.git ] && git -C .. pull --ff-only
+  .venv/bin/pip install -q -r requirements.txt
+  .venv/bin/python main.py
+  echo "Бот остановился, перезапуск через 10 с"; sleep 10
+done
