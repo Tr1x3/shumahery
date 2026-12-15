@@ -48,7 +48,25 @@ async def _run(*args: str) -> tuple[int, str]:
     return proc.returncode, out.decode(errors="ignore")
 
 
-async def tailscale_funnel() -> str:
+FUNNEL_PORTS = (443, 8443, 10000)  # Funnel умеет только эти внешние порты
+
+
+def _funnel_slot(status: dict, dns: str, local_port: int) -> int | None:
+    """Внешний порт Funnel для бота: уже наш или свободный. Чужие не трогаем."""
+    tcp = status.get("TCP") or {}
+    web_cfg = status.get("Web") or {}
+    for port in FUNNEL_PORTS:
+        handlers = (web_cfg.get(f"{dns}:{port}") or {}).get("Handlers") or {}
+        proxy = str((handlers.get("/") or {}).get("Proxy", ""))
+        if proxy.rstrip("/").endswith(f":{local_port}"):
+            return port  # уже настроено на нас
+    for port in FUNNEL_PORTS:
+        if str(port) not in tcp:
+            return port
+    return None
+
+
+async def tailscale_funnel(local_port: int) -> str:
     """Включает Funnel на порт API и возвращает публичный https-адрес сервера."""
     exe = tailscale_exe()
     if not exe:
@@ -59,11 +77,23 @@ async def tailscale_funnel() -> str:
     dns = (json.loads(out).get("Self") or {}).get("DNSName", "").rstrip(".")
     if not dns:
         sys.exit("Tailscale не сообщил имя сервера. Включи MagicDNS в админке Tailscale")
-    code, out = await _run(exe, "funnel", "--bg", str(config.PORT))
+    code, out = await _run(exe, "serve", "status", "--json")
+    try:
+        status = json.loads(out) if code == 0 and out.strip().startswith("{") else {}
+    except ValueError:
+        status = {}
+    port = _funnel_slot(status, dns, local_port)
+    if port is None:
+        sys.exit("Все порты Funnel (443, 8443, 10000) заняты другими сервисами. Освободи один или задай PUBLIC_URL")
+    if port != 443:
+        log.info("Порт 443 в Funnel занят другим сервисом — не трогаю его, беру %s", port)
+    code, out = await _run(exe, "funnel", "--bg", f"--https={port}", str(local_port))
     if code != 0:
         log.error("Funnel не включился:\n%s", out.strip())
+        if "access denied" in out.lower() or "permission" in out.lower():
+            sys.exit("Нет прав на Funnel. Выполни один раз: sudo tailscale set --operator=$USER")
         sys.exit("Включи Funnel по ссылке выше (один раз в админке Tailscale) и запусти снова")
-    return f"https://{dns}"
+    return f"https://{dns}" + ("" if port == 443 else f":{port}")
 
 
 async def main():
@@ -86,11 +116,20 @@ async def main():
 
     runner = web.AppRunner(app)
     await runner.setup()
-    await web.TCPSite(runner, config.HOST, config.PORT).start()
-    log.info("API слушает http://%s:%s", config.HOST, config.PORT)
+    port = None
+    for candidate in range(config.PORT, config.PORT + 20):
+        try:
+            await web.TCPSite(runner, config.HOST, candidate).start()
+            port = candidate
+            break
+        except OSError:
+            log.warning("Порт %s занят другой программой, пробую следующий", candidate)
+    if port is None:
+        sys.exit(f"Порты {config.PORT}–{config.PORT + 19} заняты. Поменяй PORT в backend/.env")
+    log.info("API слушает http://%s:%s", config.HOST, port)
 
     if not link.api_url:
-        link.api_url = await tailscale_funnel()
+        link.api_url = await tailscale_funnel(port)
     log.info("Публичный адрес API: %s", link.api_url)
     await set_menu_button(bot, link)
     try:

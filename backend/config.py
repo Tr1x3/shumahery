@@ -35,7 +35,7 @@ WEBAPP_URL = os.environ.get("WEBAPP_URL", "").rstrip("/") + "/"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 
 HOST = os.environ.get("HOST", "127.0.0.1")
-PORT = int(os.environ.get("PORT", "8080"))
+PORT = int(os.environ.get("PORT", "8787"))
 DB_PATH = os.environ.get("DB_PATH", str(BASE_DIR / "data.db"))
 TIMEZONE = os.environ.get("TIMEZONE", "Europe/Minsk")
 CURRENCY = os.environ.get("CURRENCY", "BYN")
