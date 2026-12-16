@@ -576,7 +576,39 @@ async function renderCabinet(root) {
   cabinetSettings(root, u);
 }
 
+function payState(l) {
+  if (l.paid) return h('span', { class: 'pill go' }, icon('check'), 'оплатил');
+  if (l.claimed_at) return h('span', { class: 'pill wait' }, 'говорит, что оплатил');
+  return h('span', { class: 'pill stop' }, 'не оплатил');
+}
+
+function payRow(l, withPeriod) {
+  const acts = l.paid
+    ? h('button', { class: 'btn small ghost', onclick: () => act(() => api('/api/driver/paid', { line_id: l.id, paid: false }), 'Отметка снята') }, 'Снять')
+    : h('div', { class: 'row', style: { gap: '6px' } },
+      l.claimed_at ? h('button', { class: 'btn small', onclick: () => act(() => api('/api/driver/paid', { line_id: l.id, paid: false }), `${l.name}: попросили проверить перевод`) }, 'Нет') : null,
+      h('button', { class: 'btn small go', onclick: () => act(() => api('/api/driver/paid', { line_id: l.id, paid: true }), `${l.name}: оплата подтверждена`) }, l.claimed_at ? 'Пришли' : 'Оплатил'));
+  return h('div', { class: 'item' }, avatar(l.name, l.user_id ?? l.name),
+    h('div', { class: 'grow' }, h('div', { class: 't' }, `${l.name} · ${money(l.cents)}`),
+      h('div', { class: 's' }, withPeriod ? shortRange(l.date_from, l.date_to) + ' · ' : '', payState(l))),
+    acts);
+}
+
+function payments(root, pm) {
+  if (!pm) return;
+  const total = pm.lines.length;
+  root.append(section('Оплаты за ' + shortRange(pm.from, pm.to), h('span', {}, `${pm.paid} из ${total}`)));
+  if (pm.claimed) root.append(h('div', { class: 'note' }, icon('alert'), h('span', {}, `${pm.claimed} ${plural(pm.claimed, 'человек говорит', 'человека говорят', 'человек говорят')}, что оплатили. Проверь и нажми «Пришли».`)));
+  root.append(h('div', { class: 'list pay' }, total ? pm.lines.map((l) => payRow(l, false)) : h('div', { class: 'item muted sm' }, 'В этом счёте никто ничего не должен')));
+  if (pm.older.length) {
+    root.append(section('Долги с прошлых недель'));
+    root.append(h('div', { class: 'list pay' }, pm.older.map((l) => payRow(l, true))));
+  }
+}
+
 function myCar(root, c, p) {
+  payments(root, c.payments);
+  root.append(section('Моя машина'));
   const r = c.result;
   const owed = r ? r.people.reduce((a, x) => a + x.cents, 0) : 0;
   root.append(h('div', { class: 'hero' }, h('div', { class: 'stripe' }),
@@ -627,8 +659,13 @@ function bill(b) {
   r.append(sumRow);
   const acts = h('div', { class: b.pay_url ? 'grid2' : '', style: { marginTop: '12px' } });
   if (b.pay_url) acts.append(h('button', { class: 'btn dark', onclick: () => (tg && tg.openLink ? tg.openLink(b.pay_url) : window.open(b.pay_url)) }, icon('card'), 'Оплатить'));
-  acts.append(h('button', { class: 'btn primary', onclick: () => act(() => api('/api/bill/claim', { line_id: b.id }), 'Водитель получил отметку') }, 'Я оплатил'));
-  r.append(acts);
+  if (b.claimed_at) {
+    acts.append(h('button', { class: 'btn ghost', onclick: () => act(() => api('/api/bill/claim', { line_id: b.id }), 'Напомнили водителю') }, icon('check'), 'Отмечено · напомнить'));
+    r.append(acts, h('div', { class: 'pill wait', style: { marginTop: '10px' } }, icon('clock'), 'Ждём, когда водитель подтвердит'));
+  } else {
+    acts.append(h('button', { class: 'btn primary', onclick: () => act(() => api('/api/bill/claim', { line_id: b.id }), 'Отмечено. Водитель подтвердит') }, 'Я оплатил'));
+    r.append(acts);
+  }
   return r;
 }
 
@@ -692,8 +729,9 @@ async function renderDriver(root) {
       root.append(h('details', { class: 'card fold' },
         h('summary', {}, h('div', { class: 'row spread' },
           h('div', {}, h('b', {}, shortRange(s.date_from, s.date_to)), h('div', { class: 'muted sm' }, `${money(s.total_cents)} · оплатили ${paidCnt} из ${s.lines.length}`)),
-          paidCnt === s.lines.length ? h('span', { class: 'pill go' }, 'всё') : icon('chev', 'chev'))),
-        h('div', { style: { marginTop: '8px' } }, s.lines.map((l) => switchEl(`${l.name} · ${money(l.cents)}`, l.paid ? 'оплачено' : 'ждём оплату',
+          paidCnt === s.lines.length ? h('span', { class: 'pill go' }, 'всё')
+            : s.lines.some((l) => !l.paid && l.claimed_at) ? h('span', { class: 'pill wait' }, 'проверь') : icon('chev', 'chev'))),
+        h('div', { style: { marginTop: '8px' } }, s.lines.map((l) => switchEl(`${l.name} · ${money(l.cents)}`, l.paid ? 'оплачено' : l.claimed_at ? 'говорит, что оплатил — проверь' : 'ждём оплату',
           h('input', { type: 'checkbox', checked: !!l.paid, onchange: (e) => act(() => api('/api/driver/paid', { line_id: l.id, paid: e.target.checked }), e.target.checked ? 'Отмечено' : 'Снято') }))))));
     });
   }

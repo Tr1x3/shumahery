@@ -193,15 +193,9 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
         if line["driver_id"] != cb.from_user.id:
             return await cb.answer("Это может только водитель", show_alert=True)
         ok = action == "ok"
-        db.run("UPDATE settlement_lines SET paid = ? WHERE id = ?", 1 if ok else 0, line["id"])
+        await svc.confirm_paid(svc.bill_line(line["id"]), ok)
         await cb.message.edit_text(cb.message.text + ("\n✅ Подтверждено" if ok else "\n❌ Не подтверждено"))
         await cb.answer()
-        if line["user_id"]:
-            drv = db.user(line["driver_id"])
-            await notifier.send(line["user_id"],
-                                f"✅ {drv['name']} подтвердил(а) оплату {money(line['cents'])}." if ok else
-                                f"⚠️ {drv['name']} пока не видит оплату {money(line['cents'])}. Проверь перевод.",
-                                button=False)
 
     def active(message: Message) -> dict | None:
         u = db.user(message.from_user.id)

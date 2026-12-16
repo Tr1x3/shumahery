@@ -119,6 +119,9 @@ class DB:
         cols = {r["name"] for r in self.all("PRAGMA table_info(trips)")}
         if "finished_at" not in cols:  # «Завершить поездку»
             self.run("ALTER TABLE trips ADD COLUMN finished_at INTEGER")
+        cols = {r["name"] for r in self.all("PRAGMA table_info(settlement_lines)")}
+        if "claimed_at" not in cols:  # пассажир нажал «Я оплатил», водитель ещё не подтвердил
+            self.run("ALTER TABLE settlement_lines ADD COLUMN claimed_at INTEGER")
 
     # --- low level ---
     def all(self, sql: str, *args) -> list[dict]:

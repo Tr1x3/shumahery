@@ -525,7 +525,7 @@ class Service:
             except ValueError:
                 g["estimate_cents"] = None  # у «топливного» водителя ещё нет цифр пробега/цены
         bills = self.db.all(
-            "SELECT l.id, l.rides, l.cents, l.paid, s.date_from, s.date_to, s.created_at, s.driver_id, u.name AS driver_name "
+            "SELECT l.id, l.rides, l.cents, l.paid, l.claimed_at, s.date_from, s.date_to, s.created_at, s.driver_id, u.name AS driver_name "
             "FROM settlement_lines l JOIN settlements s ON s.id = l.settlement_id JOIN users u ON u.id = s.driver_id "
             "WHERE l.user_id = ? ORDER BY s.created_at DESC LIMIT 30", me["id"])
         for bill in bills:
@@ -539,6 +539,20 @@ class Service:
         if me["is_driver"]:
             out["my_car"] = self.my_car(me, a, b)
         return out
+
+    def payments(self, driver_id: int) -> dict | None:
+        """Кто оплатил последний счёт водителя, а кто нет; плюс долги с прошлых недель."""
+        last = self.db.one("SELECT * FROM settlements WHERE driver_id = ? ORDER BY created_at DESC LIMIT 1", driver_id)
+        if not last:
+            return None
+        q = ("SELECT l.id, l.user_id, l.name, l.cents, l.paid, l.claimed_at, s.date_from, s.date_to FROM settlement_lines l "
+             "JOIN settlements s ON s.id = l.settlement_id WHERE ")
+        lines = self.db.all(q + "l.settlement_id = ? AND l.cents > 0 ORDER BY l.paid, l.claimed_at IS NULL, l.name", last["id"])
+        older = self.db.all(q + "s.driver_id = ? AND s.id != ? AND l.paid = 0 AND l.cents > 0 "
+                                "ORDER BY s.date_from, l.name", driver_id, last["id"])
+        return {"period": fmt_period(last["date_from"], last["date_to"]), "from": last["date_from"], "to": last["date_to"],
+                "lines": lines, "older": older,
+                "paid": sum(1 for x in lines if x["paid"]), "claimed": sum(1 for x in lines if not x["paid"] and x["claimed_at"])}
 
     def my_car(self, me: dict, a: str, b: str) -> dict:
         """Для водителя: его поездки за период, кто сколько должен и его собственная доля."""
@@ -565,6 +579,7 @@ class Service:
             except ValueError:
                 error = "Заполни пробег, расход и цену литра во вкладке «Расчёт», чтобы видеть суммы"
         return {"trips": rows, "done": sum(1 for t in rows if t["status"] == "departed"), "result": res,
+                "payments": self.payments(me["id"]),
                 "error": error, "counts_self": bool(settings["driver_counts_self"]) if settings["mode"] == "per_day"
                 else bool(settings["driver_pays"])}
 
@@ -587,7 +602,7 @@ class Service:
                                   me["id"])
         for s in settlements:
             s["period"] = fmt_period(s["date_from"], s["date_to"])
-            s["lines"] = self.db.all("SELECT id, user_id, name, rides, cents, paid FROM settlement_lines "
+            s["lines"] = self.db.all("SELECT id, user_id, name, rides, cents, paid, claimed_at FROM settlement_lines "
                                      "WHERE settlement_id = ? ORDER BY name", s["id"])
             s.pop("params", None)
         return {"settings": settings, "unconfirmed": self.unconfirmed(me["id"]), "presets": presets,
@@ -744,22 +759,41 @@ class Service:
                                    f"📄 Расчёт за {fmt_period(a, b)}. Счета отправлены: {sent}.")
         return {"ok": True, "sent": sent, "settlement_id": sid}
 
-    def set_paid(self, me: dict, body: dict) -> dict:
-        line = self.db.one("SELECT l.*, s.driver_id FROM settlement_lines l JOIN settlements s ON s.id = l.settlement_id "
-                           "WHERE l.id = ?", int(body.get("line_id", 0)))
+    def bill_line(self, line_id: int) -> dict | None:
+        return self.db.one("SELECT l.*, s.driver_id, s.date_from, s.date_to FROM settlement_lines l "
+                           "JOIN settlements s ON s.id = l.settlement_id WHERE l.id = ?", line_id)
+
+    async def set_paid(self, me: dict, body: dict) -> dict:
+        line = self.bill_line(int(body.get("line_id", 0)))
         if not line:
             raise ApiError("Строка не найдена")
         self._check_can_manage(me, line["driver_id"])
-        self.db.run("UPDATE settlement_lines SET paid = ? WHERE id = ?", 1 if body.get("paid") else 0, line["id"])
+        await self.confirm_paid(line, bool(body.get("paid")))
         return {"ok": True}
 
+    async def confirm_paid(self, line: dict, ok: bool) -> None:
+        """Водитель подтвердил оплату (или сказал, что денег нет) — из приложения или из бота."""
+        was_claimed = bool(line.get("claimed_at"))
+        if ok:
+            self.db.run("UPDATE settlement_lines SET paid = 1 WHERE id = ?", line["id"])
+        else:
+            self.db.run("UPDATE settlement_lines SET paid = 0, claimed_at = NULL WHERE id = ?", line["id"])
+        changed = (ok and not line["paid"]) or (not ok and (line["paid"] or was_claimed))
+        if not line["user_id"] or not changed:
+            return  # ничего не поменялось — не беспокоим человека
+        drv = self.db.user(line["driver_id"])
+        await self.n.send(line["user_id"],
+                          f"✅ {drv['name']} подтвердил(а) оплату {money(line['cents'])}." if ok else
+                          f"⚠️ {drv['name']} пока не видит оплату {money(line['cents'])} "
+                          f"за {fmt_period(line['date_from'], line['date_to'])}. Проверь перевод.", button=not ok)
+
     async def claim_paid(self, me: dict, body: dict) -> dict:
-        line = self.db.one("SELECT l.*, s.driver_id, s.date_from, s.date_to FROM settlement_lines l "
-                           "JOIN settlements s ON s.id = l.settlement_id WHERE l.id = ?", int(body.get("line_id", 0)))
+        line = self.bill_line(int(body.get("line_id", 0)))
         if not line or line["user_id"] != me["id"]:
             raise ApiError("Счёт не найден")
         if line["paid"]:
             return {"ok": True, "already": True}
+        self.db.run("UPDATE settlement_lines SET claimed_at = ? WHERE id = ?", int(time.time()), line["id"])
         await self.n.ask_paid_confirm(
             line["driver_id"],
             f"💸 {me['name']} пишет, что оплатил(а) {money(line['cents'])} за {fmt_period(line['date_from'], line['date_to'])}.",
@@ -947,7 +981,7 @@ def create_app(db: DB, notifier: Notifier, svc: Service | None = None) -> web.Ap
     post("/api/driver/calc", svc.calc_preview)
     post("/api/driver/pdf", svc.calc_pdf, True)
     post("/api/driver/send", svc.calc_send, True)
-    post("/api/driver/paid", svc.set_paid)
+    post("/api/driver/paid", svc.set_paid, True)
     post("/api/bill/claim", svc.claim_paid, True)
     post("/api/admin/user", svc.admin_update, True)
     return app
