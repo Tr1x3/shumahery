@@ -387,13 +387,33 @@ async function updateMap(tripId, m) {
     m.map = L.map(m.box, { zoomControl: false, attributionControl: true }).setView(pos, 15);
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19, className: 'tiles-dark', attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(m.map);
-    m.marker = L.marker(pos, { icon: L.divIcon({ className: 'carpin', html: '<div class="carpin-in">' + '<svg viewBox="0 0 24 24">' + ICONS.car + '</svg></div>', iconSize: [38, 38], iconAnchor: [19, 19] }) }).addTo(m.map);
+    m.marker = L.marker(pos, { icon: L.divIcon({ className: 'carpin', html: '<div class="carpin-halo"></div><div class="carpin-rot">' + CAR_SVG + '</div>', iconSize: [64, 64], iconAnchor: [32, 32] }), keyboard: false }).addTo(m.map);
+    // во время зума машинка не «едет», а сразу встаёт на место
+    m.map.on('zoomstart', () => m.box.classList.add('zooming'));
+    m.map.on('zoomend', () => setTimeout(() => m.box.classList.remove('zooming'), 60));
   } else {
     m.marker.setLatLng(pos);
     if (!m.map.getBounds().pad(-0.2).contains(pos)) m.map.panTo(pos);
   }
+  // куда смотрит машинка: курс из GPS, а если его нет — по тому, куда сдвинулась
+  let heading = typeof loc.heading === 'number' && !Number.isNaN(loc.heading) ? loc.heading : null;
+  if (heading == null && m.prev && m.map.distance(m.prev, pos) > 8) heading = bearing(m.prev, pos);
+  if (heading != null) {
+    const cur = m.heading ?? heading;
+    m.heading = cur + ((((heading - cur) % 360) + 540) % 360 - 180);  // поворот по короткой дуге
+    const rot = m.el.querySelector('.carpin-rot');
+    if (rot) rot.style.transform = `rotate(${m.heading}deg)`;
+  }
+  m.prev = pos;
   setTimeout(() => m.map && m.map.invalidateSize(), 50);
 }
+
+const CAR_SVG = '<svg class="car-top" viewBox="0 0 44 72" aria-hidden="true"><defs><linearGradient id="cb" x1="0" x2="1"><stop offset="0" stop-color="#e0a816"/><stop offset=".5" stop-color="#ffd04a"/><stop offset="1" stop-color="#e0a816"/></linearGradient><linearGradient id="cg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5b7487"/><stop offset="1" stop-color="#1d2a35"/></linearGradient></defs><ellipse cx="22" cy="38" rx="17" ry="31" fill="rgba(0,0,0,.45)" filter="blur(2.5px)"/><rect x="3" y="22" width="5" height="4" rx="2" fill="#c8930f"/><rect x="36" y="22" width="5" height="4" rx="2" fill="#c8930f"/><rect x="6" y="4" width="32" height="64" rx="12" fill="url(#cb)" stroke="#9c7208" stroke-width="1"/><path d="M14 7.5c2.5 5 2.5 9 0 12M30 7.5c-2.5 5-2.5 9 0 12" stroke="#c8930f" stroke-width="1" fill="none"/><path d="M10.5 24c7-3.4 16-3.4 23 0l-2.2 9.5c-6-1.6-12.6-1.6-18.6 0z" fill="url(#cg)"/><rect x="12.5" y="33.5" width="19" height="17" rx="4" fill="#f3bd2a"/><path d="M10 34.5l2 1v14l-2 1.5zM34 34.5l-2 1v14l2 1.5z" fill="#2a3a47"/><path d="M12.7 52c6-1.4 12.6-1.4 18.6 0l1.8 6.5c-7 2.2-15.2 2.2-22.2 0z" fill="url(#cg)"/><path d="M9.5 8.5c1.5-2.4 4-3.6 6.5-3.8l-.5 2.6c-2.2.3-4.3 1.2-6 2.7z" fill="#fffbe6"/><path d="M34.5 8.5c-1.5-2.4-4-3.6-6.5-3.8l.5 2.6c2.2.3 4.3 1.2 6 2.7z" fill="#fffbe6"/><rect x="9" y="64" width="7" height="2.6" rx="1.3" fill="#ff4b3e"/><rect x="28" y="64" width="7" height="2.6" rx="1.3" fill="#ff4b3e"/></svg>';
+const bearing = (a, b) => {
+  const r = Math.PI / 180, [la1, lo1] = a.map((x) => x * r), [la2, lo2] = b.map((x) => x * r);
+  const y = Math.sin(lo2 - lo1) * Math.cos(la2), x = Math.cos(la1) * Math.sin(la2) - Math.sin(la1) * Math.cos(la2) * Math.cos(lo2 - lo1);
+  return (Math.atan2(y, x) / r + 360) % 360;
+};
 
 let mapTimer = null;
 function pollMaps() {
