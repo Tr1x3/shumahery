@@ -793,11 +793,10 @@ class Service:
             raise ApiError("Счёт не найден")
         if line["paid"]:
             return {"ok": True, "already": True}
-        self.db.run("UPDATE settlement_lines SET claimed_at = ? WHERE id = ?", int(time.time()), line["id"])
-        await self.n.ask_paid_confirm(
-            line["driver_id"],
-            f"💸 {me['name']} пишет, что оплатил(а) {money(line['cents'])} за {fmt_period(line['date_from'], line['date_to'])}.",
-            line["id"])
+        # без подтверждений: нажал «Я оплатил» — значит оплачено, водитель просто видит это
+        self.db.run("UPDATE settlement_lines SET paid = 1, claimed_at = ? WHERE id = ?", int(time.time()), line["id"])
+        await self.n.send(line["driver_id"], f"💸 {me['name']} оплатил(а) {money(line['cents'])} "
+                                             f"за {fmt_period(line['date_from'], line['date_to'])}.", button=False)
         return {"ok": True}
 
     # ------------------------------------------------------------ admin

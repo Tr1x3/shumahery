@@ -189,7 +189,9 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
                 return await cb.answer("Уже отмечено как оплачено 👍", show_alert=True)
             me = db.user(cb.from_user.id)
             await svc.claim_paid(me, {"line_id": line["id"]})
-            return await cb.answer("Водитель получил уведомление и подтвердит оплату", show_alert=True)
+            await cb.message.edit_reply_markup(reply_markup=None)
+            await cb.message.answer("✅ Отмечено как оплачено. Водитель видит это в приложении.")
+            return await cb.answer()
         if line["driver_id"] != cb.from_user.id:
             return await cb.answer("Это может только водитель", show_alert=True)
         ok = action == "ok"

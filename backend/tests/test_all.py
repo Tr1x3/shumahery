@@ -261,25 +261,14 @@ async def test_week_settlement_both_modes(env):
     # водитель видит, кто оплатил: пока никто
     pm = (await call(10, f"/api/cabinet?from={days[0]}&to={t.isoformat()}"))["my_car"]["payments"]
     assert pm["paid"] == 0 and pm["claimed"] == 0 and len(pm["lines"]) == 3
-    # Паша нажал «Я оплатил» — отметка сохраняется, водитель видит «говорит, что оплатил»
-    await call(20, "/api/bill/claim", {"line_id": line_id})
+    # Паша нажал «Я оплатил» — сразу оплачено, водителю короткое сообщение без кнопок
     await call(21, "/api/bill/claim", {"line_id": line_id}, expect=400)  # чужой счёт
-    assert (await call(20, f"/api/cabinet?from={days[0]}&to={t.isoformat()}"))["bills"][0]["claimed_at"]
-    pm = (await call(10, f"/api/cabinet?from={days[0]}&to={t.isoformat()}"))["my_car"]["payments"]
-    assert pm["claimed"] == 1 and pm["lines"][0]["name"] == "Паша"
-    # водитель: «Нет» — отметка снимается, Паше сообщение
-    await call(10, "/api/driver/paid", {"line_id": line_id, "paid": False})
-    assert any(uid == 20 and "не видит оплату" in txt for uid, txt in n.msgs)
-    assert not (await call(20, f"/api/cabinet?from={days[0]}&to={t.isoformat()}"))["bills"][0]["claimed_at"]
-    # снова «Я оплатил» → водитель «Пришли» → оплачено, Паше подтверждение
     await call(20, "/api/bill/claim", {"line_id": line_id})
-    await call(11, "/api/driver/paid", {"line_id": line_id, "paid": True}, expect=403)  # чужой водитель
-    await call(10, "/api/driver/paid", {"line_id": line_id, "paid": True})
+    assert any(uid == 10 and "Паша оплатил" in txt for uid, txt in n.msgs)
     cab = await call(20, f"/api/cabinet?from={days[0]}&to={t.isoformat()}")
     assert cab["bills"][0]["paid"] == 1
-    assert any(uid == 20 and "подтвердил" in txt for uid, txt in n.msgs)
     pm = (await call(10, f"/api/cabinet?from={days[0]}&to={t.isoformat()}"))["my_car"]["payments"]
-    assert pm["paid"] == 1 and pm["claimed"] == 0
+    assert pm["paid"] == 1 and next(x for x in pm["lines"] if x["name"] == "Паша")["paid"] == 1
 
     # «топливный» водитель
     trip = db.get_or_create_trip(11, days[0], "to")
