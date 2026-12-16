@@ -53,6 +53,16 @@ CREATE TABLE IF NOT EXISTS trips (
     UNIQUE (driver_id, date, direction)
 );
 
+-- Где сейчас машина. Только пока поездка идёт; после «Завершить» строка удаляется.
+CREATE TABLE IF NOT EXISTS trip_location (
+    trip_id     INTEGER PRIMARY KEY REFERENCES trips(id) ON DELETE CASCADE,
+    lat         REAL NOT NULL,
+    lon         REAL NOT NULL,
+    accuracy    REAL,
+    heading     REAL,
+    updated_at  INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS bookings (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id     INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
@@ -95,6 +105,12 @@ class DB:
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        cols = {r["name"] for r in self.all("PRAGMA table_info(trips)")}
+        if "finished_at" not in cols:  # «Завершить поездку»
+            self.run("ALTER TABLE trips ADD COLUMN finished_at INTEGER")
 
     # --- low level ---
     def all(self, sql: str, *args) -> list[dict]:

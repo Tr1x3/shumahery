@@ -39,6 +39,8 @@ const ICONS = {
   alert: '<path d="M12 4 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2v.3"/>',
   chev: '<path d="m6 9 6 6 6-6"/>',
   send: '<path d="M4 12 20 4l-4 16-4.5-6.5z"/><path d="M11.5 13.5 20 4"/>',
+  flag: '<path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/>',
+  pin: '<path d="M12 21s-6.5-6.2-6.5-11.5a6.5 6.5 0 0 1 13 0C18.5 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.3"/>',
   plug: '<path d="M9 3v5M15 3v5M6.5 8h11v3a5.5 5.5 0 0 1-11 0z"/><path d="M12 16.5V21"/>',
 };
 const icon = (name, cls = '') => {
@@ -195,7 +197,8 @@ function ticket(t, sch, dir) {
   const drivingMyself = dir.trips.some((x) => x.is_my_trip && x.status !== 'cancelled');
   const canBook = !t.is_my_trip && !drivingMyself && sch.can_book && t.status === 'open' && !dir.my_booking && t.free > 0;
   let status;
-  if (t.status === 'departed') status = h('span', { class: 'pill go' + (t.date === S.me.today ? ' live' : '') }, h('span', { class: 'dot' }), t.date === S.me.today ? 'В пути' : 'Состоялась');
+  if (t.status === 'departed' && t.finished) status = h('span', { class: 'pill go' }, icon('check'), 'Завершена');
+  else if (t.status === 'departed') status = h('span', { class: 'pill go' + (t.date === S.me.today ? ' live' : '') }, h('span', { class: 'dot' }), t.date === S.me.today ? 'В пути' : 'Состоялась');
   else if (t.status === 'cancelled') status = h('span', { class: 'pill stop' }, 'Не едет');
   else if (t.free === 0) status = h('span', { class: 'pill' }, 'Мест нет');
   else status = h('span', { class: 'pill' + (t.time ? '' : ' wait') }, t.time ? `Свободно ${t.free} из ${t.seats}` : 'Время уточняется');
@@ -246,13 +249,21 @@ function ticket(t, sch, dir) {
     h('div', { class: 'ticket-head' },
       h('div', {}, h('div', { class: 'when' + (t.time ? '' : ' tbd') }, t.time || '––:––')),
       h('div', { class: 'who' }, h('b', { class: 'ellipsis' }, t.is_my_trip ? 'Ты за рулём' : t.driver_name), h('span', {}, t.car || dirLabel(t.direction)))),
-    h('div', { class: 'ticket-status' }, status, t.my_booking_id ? h('span', { class: 'pill go' }, icon('check'), 'Ты едешь') : null),
+    h('div', { class: 'ticket-status' }, status, t.my_booking_id ? h('span', { class: 'pill go' }, icon('check'), 'Ты едешь') : null,
+      t.price_cents ? h('span', { class: 'pill' }, '≈ ' + money(t.price_cents) + ' / место') : null),
+    t.live ? liveMap(t) : null,
     car, names,
     foot.children.length ? [h('div', { class: 'perf' }), foot] : h('div', { style: { height: '16px' } }));
 }
 
 function driverControls(t, foot) {
   if (t.is_my_trip && t.status === 'open' && t.date === S.me.today) foot.append(swipe('Свайпни — я выехал', () => depart(t)));
+  if (t.status === 'departed' && !t.finished && t.date === S.me.today) {
+    if (t.is_my_trip && !(Track.tripId === t.trip_id && Track.on)) {
+      foot.append(h('button', { class: 'btn ghost', onclick: () => Track.start(t.trip_id) }, icon('pin'), 'Включить геолокацию'));
+    }
+    foot.append(h('button', { class: 'btn primary', onclick: () => finishTrip(t) }, icon('flag'), 'Завершить поездку'));
+  }
   const tool = (ic, label, fn, cls = '', disabled = false) => h('button', { class: 'tool ' + cls, onclick: fn, disabled }, icon(ic), label);
   const tools = h('div', { class: 'tools' });
   if (t.status === 'departed') tools.append(tool('undo', 'Не выехал', () => tripAction('/api/trip/reopen', t, 'Отметка снята')));
@@ -284,7 +295,117 @@ function swipe(label, onDone) {
 const tripBody = (t, extra = {}) => ({ driver_id: t.driver_id, date: t.date, direction: t.direction, ...extra });
 function book(t) { haptic('medium'); return act(() => api('/api/book', tripBody(t)), 'Место твоё'); }
 async function unbook(t) { if (await confirmBox('Отменить бронь?')) act(() => api('/api/unbook', { booking_id: t.my_booking_id }), 'Бронь отменена'); }
-function depart(t) { return act(() => api('/api/trip/depart', tripBody(t)), (r) => `Отмечено. Уведомления: ${r.notified}`); }
+async function depart(t) {
+  const r = await act(() => api('/api/trip/depart', tripBody(t)), (r) => `Отмечено. Уведомления: ${r.notified}`);
+  if (r && r.trip_id) Track.start(r.trip_id);  // геолокация включается только здесь — после «Выехал»
+}
+async function finishTrip(t) {
+  if (!(await confirmBox('Завершить поездку? Геолокация выключится, пассажиры получат сообщение.'))) return;
+  Track.stop();
+  act(() => api('/api/trip/finish', tripBody(t)), (r) => `Поездка завершена. Сообщение получили: ${r.notified}`);
+}
+
+// ───────────────────────────────────────────── геолокация водителя
+const Track = {
+  tripId: null, on: false, watch: null, timer: null, last: 0, lock: null,
+  start(tripId) {
+    this.stop();
+    this.tripId = tripId;
+    const send = (lat, lon, accuracy, heading) => {
+      const now = Date.now();
+      if (now - this.last < 4000) return;
+      this.last = now;
+      api('/api/trip/location', { trip_id: tripId, lat, lon, accuracy, heading }).catch((e) => { if (e.status === 409) this.stop(); });
+    };
+    const fail = (why) => { this.stop(); toast(why, true); render(); };
+    if (navigator.geolocation) {
+      this.on = true;
+      this.watch = navigator.geolocation.watchPosition(
+        (p) => send(p.coords.latitude, p.coords.longitude, p.coords.accuracy, p.coords.heading),
+        (e) => (e.code === 1 && tg && tg.LocationManager ? this.viaTelegram(send, fail) : fail(e.code === 1 ? 'Нет доступа к геолокации — разреши её Telegram в настройках телефона' : 'Не получается определить место')),
+        { enableHighAccuracy: true, maximumAge: 3000, timeout: 20000 });
+    } else if (tg && tg.LocationManager) this.viaTelegram(send, fail);
+    else return fail('Это устройство не отдаёт геолокацию');
+    try { navigator.wakeLock && navigator.wakeLock.request('screen').then((l) => { this.lock = l; }).catch(() => {}); } catch (_) {}
+    toast('Геолокация включена — пассажиры видят машину');
+  },
+  viaTelegram(send, fail) {
+    const lm = tg.LocationManager;
+    if (this.watch != null) { navigator.geolocation.clearWatch(this.watch); this.watch = null; }
+    lm.init(() => {
+      if (!lm.isLocationAvailable) return fail('Геолокация недоступна');
+      this.on = true;
+      const tick = () => lm.getLocation((loc) => { if (loc) send(loc.latitude, loc.longitude, loc.horizontal_accuracy, loc.course); else if (!lm.isAccessGranted) fail('Нет доступа к геолокации'); });
+      tick(); this.timer = setInterval(tick, 5000);
+    });
+  },
+  stop() {
+    if (this.watch != null && navigator.geolocation) navigator.geolocation.clearWatch(this.watch);
+    if (this.timer) clearInterval(this.timer);
+    if (this.lock) this.lock.release().catch(() => {});
+    Object.assign(this, { tripId: null, on: false, watch: null, timer: null, lock: null, last: 0 });
+  },
+};
+
+// ───────────────────────────────────────────── карта с машиной
+const Maps = new Map();  // trip_id → { el, map, marker, info }
+let leafletReady = null;
+function loadLeaflet() {
+  if (window.L) return Promise.resolve();
+  if (leafletReady) return leafletReady;
+  const add = (tag, attrs) => new Promise((ok, err) => { const el = document.createElement(tag); Object.assign(el, attrs, { crossOrigin: '' }); el.onload = ok; el.onerror = err; document.head.append(el); });
+  leafletReady = Promise.all([
+    add('link', { rel: 'stylesheet', href: 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css', integrity: 'sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=' }),
+    add('script', { src: 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js', integrity: 'sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=' }),
+  ]).catch((e) => { leafletReady = null; throw e; });
+  return leafletReady;
+}
+
+function liveMap(t) {
+  let m = Maps.get(t.trip_id);
+  if (!m) {
+    const box = h('div', { class: 'map' });
+    const info = h('div', { class: 'map-info' }, 'Ждём геолокацию водителя…');
+    m = { el: h('div', { class: 'mapcard' }, box, info), box, info, map: null, marker: null };
+    Maps.set(t.trip_id, m);
+  }
+  pollMaps();
+  return m.el;
+}
+
+async function updateMap(tripId, m) {
+  let r;
+  try { r = await api('/api/trip/location?trip_id=' + tripId); } catch (_) { return; }
+  if (!r.live) { Maps.delete(tripId); if (S.tab === 'trips') render(); return; }
+  const loc = r.location;
+  if (!loc) { m.info.textContent = 'Ждём геолокацию водителя…'; return; }
+  const ago = loc.age < 15 ? 'только что' : loc.age < 90 ? `${loc.age} с назад` : `${Math.round(loc.age / 60)} мин назад`;
+  m.info.textContent = (loc.age > 180 ? 'Связь с машиной пропала · ' : 'Машина здесь · ') + ago;
+  try { await loadLeaflet(); } catch (_) { m.info.textContent = 'Карта не загрузилась'; return; }
+  const pos = [loc.lat, loc.lon];
+  if (!m.map) {
+    m.map = L.map(m.box, { zoomControl: false, attributionControl: true }).setView(pos, 15);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19, className: 'tiles-dark', attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(m.map);
+    m.marker = L.marker(pos, { icon: L.divIcon({ className: 'carpin', html: '<div class="carpin-in">' + '<svg viewBox="0 0 24 24">' + ICONS.car + '</svg></div>', iconSize: [38, 38], iconAnchor: [19, 19] }) }).addTo(m.map);
+  } else {
+    m.marker.setLatLng(pos);
+    if (!m.map.getBounds().pad(-0.2).contains(pos)) m.map.panTo(pos);
+  }
+  setTimeout(() => m.map && m.map.invalidateSize(), 50);
+}
+
+let mapTimer = null;
+function pollMaps() {
+  if (mapTimer) return;
+  const tick = () => {
+    for (const [id, m] of Maps) if (!document.body.contains(m.el)) { if (m.map) m.map.remove(); Maps.delete(id); }
+    if (!Maps.size) { clearInterval(mapTimer); mapTimer = null; return; }
+    if (!document.hidden) for (const [id, m] of Maps) updateMap(id, m);
+  };
+  setTimeout(tick, 0);
+  mapTimer = setInterval(tick, 5000);
+}
 function tripAction(path, t, text) { return act(() => api(path, tripBody(t)), text); }
 
 function passengerSheet(t, p) {
@@ -367,9 +488,15 @@ async function renderCabinet(root) {
     unpaid.forEach((b) => root.append(bill(b)));
   }
 
-  root.append(section('Мои поездки'));
+  root.append(section(data.my_car ? 'Период' : 'Мои поездки'));
   root.append(h('div', { class: 'seg two', style: { '--n': 3 } }, Object.entries(P).map(([id, x]) =>
     h('button', { class: id === S.period ? 'on' : '', onclick: () => { haptic(); S.period = id; render(); } }, x.label))));
+
+  if (data.my_car) {
+    myCar(root, data.my_car, p);
+    if (!data.drivers.length && !data.bills.length) { cabinetSettings(root, u); return; }
+    root.append(section('Я пассажир'));
+  }
 
   const est = data.drivers.reduce((a, g) => a + (g.estimate_cents || 0), 0);
   root.append(h('div', { class: 'hero' }, h('div', { class: 'stripe' }),
@@ -406,6 +533,42 @@ async function renderCabinet(root) {
       h('b', { class: 'num' }, money(b.cents))))));
   }
 
+  cabinetSettings(root, u);
+}
+
+function myCar(root, c, p) {
+  const r = c.result;
+  const owed = r ? r.people.reduce((a, x) => a + x.cents, 0) : 0;
+  root.append(h('div', { class: 'hero' }, h('div', { class: 'stripe' }),
+    h('div', { class: 'lbl' }, 'Моя машина · ' + shortRange(p.from, p.to)),
+    h('div', { class: 'big' }, c.done),
+    h('div', { class: 'lbl' }, plural(c.done, 'поездка состоялась', 'поездки состоялись', 'поездок состоялось')),
+    h('div', { class: 'split' },
+      h('div', {}, h('div', { class: 'lbl' }, 'Пассажиры должны'), h('b', { class: 'num' }, r ? money(owed) : '—')),
+      h('div', {}, h('div', { class: 'lbl' }, c.counts_self ? 'Моя доля' : 'Остаётся на мне'), h('b', { class: 'num' }, r ? money(r.driver_cents) : '—')))));
+  if (c.error) root.append(h('div', { class: 'note' }, icon('alert'), h('span', {}, c.error)));
+  if (r && r.people.length) {
+    root.append(h('div', { class: 'list', style: { marginTop: '10px' } }, r.people.map((x) => h('div', { class: 'item' },
+      avatar(x.name, x.user_id ?? x.name),
+      h('div', { class: 'grow' }, h('div', { class: 't' }, x.name), h('div', { class: 's' }, rides(x.rides))),
+      h('b', { class: 'num' }, money(x.cents)))).concat(h('div', { class: 'item' },
+      h('div', { class: 'avatar', style: { background: 'var(--surface-2)' } }, icon('wheel')),
+      h('div', { class: 'grow' }, h('div', { class: 't' }, 'Я, водитель'), h('div', { class: 's' }, c.counts_self ? 'моя доля как у всех' : 'пустые места и остаток')),
+      h('b', { class: 'num' }, money(r.driver_cents))))));
+    root.append(h('p', { class: 'faint xs', style: { margin: '8px 6px 0' } }, 'Только состоявшиеся поездки. Точные суммы и счета — во вкладке «Расчёт».'));
+  }
+  if (c.trips.length) {
+    root.append(h('div', { class: 'list', style: { marginTop: '10px' } }, c.trips.map((t) => h('div', { class: 'item' },
+      h('div', { class: 'grow' },
+        h('div', { class: 't' }, `${dateLabel(t.date)} · ${dirLabel(t.direction).toLowerCase()}${t.time ? ' · ' + t.time : ''}`),
+        h('div', { class: 's ellipsis' }, t.passengers.join(', ') || 'без пассажиров')),
+      h('div', { class: 'stack', style: { justifyItems: 'end', gap: '4px' } },
+        t.status === 'departed' ? h('span', { class: 'pill go' }, t.finished ? 'завершена' : t.date === S.me.today ? 'в пути' : 'была') : h('span', { class: 'pill' }, 'впереди'),
+        t.price_cents ? h('span', { class: 'muted xs num' }, '≈ ' + money(t.price_cents) + ' / место') : null)))));
+  } else root.append(empty('car', 'В этот период ты никого не возил'));
+}
+
+function cabinetSettings(root, u) {
   root.append(section('Настройки'));
   const notify = h('input', { type: 'checkbox', checked: u.notify === 'all', onchange: (e) => act(() => api('/api/me', { notify: e.target.checked ? 'all' : 'mine' }).then(loadMe), 'Сохранено') });
   root.append(h('div', { class: 'card' },

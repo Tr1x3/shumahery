@@ -337,3 +337,51 @@ async def test_driver_week_template(env):
 
     await call(10, "/api/driver/week", {"weekday": 9, "direction": "to"}, expect=400)
     await call(10, "/api/driver/week", {"weekday": wd, "direction": "to", "time": "25:00"}, expect=400)
+
+
+async def test_finish_and_live_location(env):
+    db, n, call = env
+    d = today().isoformat()
+    await call(20, "/api/book", {"driver_id": 10, "date": d, "direction": "to"})
+    # до «Выехал» геолокацию не принимаем
+    r = await call(10, "/api/trip/location", {"lat": 53.9, "lon": 27.56}, expect=409)
+    assert "только во время поездки" in r["error"]
+    r = await call(10, "/api/trip/depart", {"date": d, "direction": "to"})
+    tid = r["trip_id"]
+    await call(10, "/api/trip/location", {"trip_id": tid, "lat": 53.9, "lon": 27.56, "accuracy": 8})
+    await call(10, "/api/trip/location", {"lat": 999, "lon": 0}, expect=400)
+    # видит пассажир этой машины и админ, но не тот, кто в ней не едет
+    loc = await call(20, f"/api/trip/location?trip_id={tid}")
+    assert loc["live"] and loc["location"]["lat"] == 53.9
+    await call(1, f"/api/trip/location?trip_id={tid}")
+    await call(21, f"/api/trip/location?trip_id={tid}", expect=403)
+    sch = await call(20, f"/api/schedule?date={d}")
+    t = next(x for x in sch["directions"][0]["trips"] if x["driver_id"] == 10)
+    assert t["live"] and not t["finished"] and t["price_cents"]
+    # чужой водитель завершить не может; свой — может, координаты стираются
+    await call(11, "/api/trip/finish", {"driver_id": 10, "date": d, "direction": "to"}, expect=403)
+    r = await call(10, "/api/trip/finish", {"date": d, "direction": "to"})
+    assert r["notified"] == 1 and any(uid == 20 and "приехали" in txt for uid, txt in n.msgs)
+    assert db.one("SELECT * FROM trip_location WHERE trip_id = ?", tid) is None
+    loc = await call(20, f"/api/trip/location?trip_id={tid}")
+    assert not loc["live"] and loc["location"] is None
+    await call(10, "/api/trip/location", {"trip_id": tid, "lat": 53.9, "lon": 27.56}, expect=409)
+    await call(10, "/api/trip/finish", {"date": d, "direction": "to"}, expect=400)
+    # завершённая поездка считается
+    assert db.find_trip(10, d, "to")["status"] == "departed"
+
+
+async def test_driver_cabinet_shows_own_car(env):
+    db, n, call = env
+    d = today().isoformat()
+    await call(20, "/api/book", {"driver_id": 10, "date": d, "direction": "to"})
+    await call(21, "/api/book", {"driver_id": 10, "date": d, "direction": "to"})
+    await call(10, "/api/trip/depart", {"date": d, "direction": "to"})
+    cab = await call(10, f"/api/cabinet?from={d}&to={d}")
+    car = cab["my_car"]
+    assert car["done"] == 1 and len(car["trips"]) == 1
+    # 13,50 на 3 доли (2 пассажира + водитель): по 4,50
+    people = {p["name"]: p["cents"] for p in car["result"]["people"]}
+    assert set(people.values()) == {450} and car["result"]["driver_cents"] == 450
+    # у пассажира блока машины нет
+    assert "my_car" not in await call(20, f"/api/cabinet?from={d}&to={d}")

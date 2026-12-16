@@ -146,7 +146,35 @@ class Service:
             "my_booking_id": my_booking,
             "is_my_trip": is_driver,
             "can_manage": is_driver or bool(me["is_admin"]),
+            "finished": bool(trip and trip.get("finished_at")),
+            # карта видна, пока машина в пути: водителю, админу и тем, кто едет
+            "live": bool(trip and status == "departed" and not trip.get("finished_at") and d == today()
+                         and (is_driver or me["is_admin"] or my_booking)),
+            "price_cents": self.seat_price(driver["id"], d, direction) if status != "cancelled" and passengers else None,
         }
+
+    def seat_price(self, driver_id: int, d: date, direction: str) -> int | None:
+        """Сколько стоит одно место в этой поездке (примерно, пока день не закончился)."""
+        settings = self.db.ensure_driver_settings(driver_id)
+        if settings["mode"] == "per_day":
+            day = self.db.all("SELECT id FROM trips WHERE driver_id = ? AND date = ? AND status != 'cancelled'",
+                              driver_id, d.isoformat())
+            riders = sum(len(self.db.passengers(t["id"])) for t in day)
+            if not riders:
+                return None
+            units = riders + (len(day) if settings["driver_counts_self"] else 0)
+            return round(settings["daily_cost_cents"] / units)
+        trip = self.db.find_trip(driver_id, d.isoformat(), direction)
+        riders = len(self.db.passengers(trip["id"])) if trip else 0
+        try:
+            res = calculate([{"date": d.isoformat(), "direction": direction,
+                              "passengers": [{"key": str(i), "user_id": None, "name": str(i)} for i in range(max(riders, 1))]}],
+                            settings)
+        except ValueError:
+            return None  # пробег/расход/цена ещё не заполнены
+        # пробег в настройках — на всю неделю, поэтому делим на типичное число поездок за неделю
+        legs_per_week = max(len(config.WORK_DAYS) * len(config.DIRECTIONS), 1)
+        return round(res["people"][0]["cents"] / legs_per_week) if riders else None
 
     def booking_window(self, me: dict, d: date) -> tuple[bool, str]:
         t = today()
@@ -317,7 +345,13 @@ class Service:
         return await self.mark_departed(trip)
 
     async def mark_departed(self, trip: dict, notify: bool = True) -> dict:
-        self.db.run("UPDATE trips SET status = 'departed', departed_at = ? WHERE id = ?", int(time.time()), trip["id"])
+        # прошлая незавершённая поездка этого водителя закрывается сама
+        for old in self.db.all("SELECT id FROM trips WHERE driver_id = ? AND status = 'departed' AND finished_at IS NULL "
+                               "AND id != ?", trip["driver_id"], trip["id"]):
+            self._finish_row(old["id"])
+        self.db.run("UPDATE trips SET status = 'departed', departed_at = ?, finished_at = NULL WHERE id = ?",
+                    int(time.time()), trip["id"])
+        self.db.run("DELETE FROM trip_location WHERE trip_id = ?", trip["id"])
         drv = self.db.user(trip["driver_id"])
         sent = 0
         if notify:
@@ -325,7 +359,65 @@ class Service:
             booked, others = self._audience(trip)
             sent += await self.n.broadcast(booked, f"🚗 {drv['name']} выехал(а) {label}! Ты в списке — выходи 🏃")
             sent += await self.n.broadcast(others, f"🚗 {drv['name']} выехал(а) {label}.")
+        return {"ok": True, "notified": sent, "trip_id": trip["id"]}
+
+    def _finish_row(self, trip_id: int) -> None:
+        self.db.run("UPDATE trips SET finished_at = ? WHERE id = ?", int(time.time()), trip_id)
+        self.db.run("DELETE FROM trip_location WHERE trip_id = ?", trip_id)  # координаты больше не храним
+
+    async def finish(self, me: dict, body: dict) -> dict:
+        trip = self._my_trip(me, body)
+        if trip["status"] != "departed":
+            raise ApiError("Сначала отметь «Выехал»")
+        if trip["finished_at"]:
+            raise ApiError("Поездка уже завершена")
+        return await self.finish_trip(trip)
+
+    async def finish_trip(self, trip: dict) -> dict:
+        self._finish_row(trip["id"])
+        drv = self.db.user(trip["driver_id"])
+        booked, _ = self._audience(trip)
+        price = self.seat_price(trip["driver_id"], parse_date(trip["date"]), trip["direction"])
+        extra = f" Примерно {money(price)} за место — точный счёт в конце недели." if price else ""
+        sent = await self.n.broadcast(booked, f"🏁 {drv['name']}: приехали ({direction_label(trip['direction']).lower()}).{extra}")
         return {"ok": True, "notified": sent}
+
+    # ------------------------------------------------------------ live location
+    def save_location(self, driver_id: int, lat, lon, accuracy=None, heading=None, trip_id=None) -> dict:
+        try:
+            lat, lon = float(lat), float(lon)
+            assert -90 <= lat <= 90 and -180 <= lon <= 180
+        except (TypeError, ValueError, AssertionError):
+            raise ApiError("Неверные координаты")
+        sql = ("SELECT * FROM trips WHERE driver_id = ? AND status = 'departed' AND finished_at IS NULL AND date = ?"
+               + (" AND id = ?" if trip_id else "") + " ORDER BY departed_at DESC LIMIT 1")
+        args = [driver_id, today().isoformat()] + ([int(trip_id)] if trip_id else [])
+        trip = self.db.one(sql, *args)
+        if not trip:
+            raise ApiError("Геолокация передаётся только во время поездки", 409)
+        num = lambda v: float(v) if isinstance(v, (int, float)) else None  # noqa: E731
+        self.db.run("INSERT INTO trip_location (trip_id, lat, lon, accuracy, heading, updated_at) VALUES (?,?,?,?,?,?) "
+                    "ON CONFLICT (trip_id) DO UPDATE SET lat = excluded.lat, lon = excluded.lon, "
+                    "accuracy = excluded.accuracy, heading = excluded.heading, updated_at = excluded.updated_at",
+                    trip["id"], lat, lon, num(accuracy), num(heading), int(time.time()))
+        return {"ok": True, "trip_id": trip["id"]}
+
+    def post_location(self, me: dict, body: dict) -> dict:
+        return self.save_location(me["id"], body.get("lat"), body.get("lon"), body.get("accuracy"),
+                                  body.get("heading"), body.get("trip_id"))
+
+    def get_location(self, me: dict, trip_id) -> dict:
+        trip = self.db.trip(int(trip_id or 0))
+        if not trip:
+            raise ApiError("Поездка не найдена", 404)
+        booked = any(p["user_id"] == me["id"] for p in self.db.passengers(trip["id"]))
+        if me["id"] != trip["driver_id"] and not me["is_admin"] and not booked:
+            raise ApiError("Машину видят только те, кто в ней едет", 403)
+        live = trip["status"] == "departed" and not trip["finished_at"]
+        loc = self.db.one("SELECT lat, lon, accuracy, heading, updated_at FROM trip_location WHERE trip_id = ?", trip["id"])
+        if loc:
+            loc["age"] = max(int(time.time()) - loc["updated_at"], 0)
+        return {"live": live, "finished": bool(trip["finished_at"]), "location": loc if live else None}
 
     async def cancel(self, me: dict, body: dict) -> dict:
         trip = self._my_trip(me, body)
@@ -343,7 +435,8 @@ class Service:
 
     async def reopen(self, me: dict, body: dict) -> dict:
         trip = self._my_trip(me, body)
-        self.db.run("UPDATE trips SET status = 'open', departed_at = NULL WHERE id = ?", trip["id"])
+        self.db.run("UPDATE trips SET status = 'open', departed_at = NULL, finished_at = NULL WHERE id = ?", trip["id"])
+        self.db.run("DELETE FROM trip_location WHERE trip_id = ?", trip["id"])
         return {"ok": True}
 
     async def confirm(self, me: dict, body: dict) -> dict:
@@ -422,8 +515,39 @@ class Service:
             bill["pay_how"], bill["pay_number"] = pay["pay_how"], pay["pay_number"]
             bill["pay_url"] = pay_link(pay, bill["cents"])
             bill["amount"] = amount_plain(bill["cents"]).replace(".", ",")
-        return {"from": a, "to": b, "drivers": list(by_driver.values()), "bills": bills,
-                "total_rides": sum(g["count"] for g in by_driver.values())}
+        out = {"from": a, "to": b, "drivers": list(by_driver.values()), "bills": bills,
+               "total_rides": sum(g["count"] for g in by_driver.values())}
+        if me["is_driver"]:
+            out["my_car"] = self.my_car(me, a, b)
+        return out
+
+    def my_car(self, me: dict, a: str, b: str) -> dict:
+        """Для водителя: его поездки за период, кто сколько должен и его собственная доля."""
+        trips = self.db.all("SELECT * FROM trips WHERE driver_id = ? AND date BETWEEN ? AND ? AND status != 'cancelled' "
+                            "ORDER BY date, CASE direction WHEN 'to' THEN 0 ELSE 1 END", me["id"], a, b)
+        rows = []
+        for t in trips:
+            pas = self.db.passengers(t["id"])
+            if t["status"] == "open" and not pas and not t["depart_time"]:
+                continue
+            rows.append({"trip_id": t["id"], "date": t["date"], "direction": t["direction"], "time": t["depart_time"],
+                         "status": t["status"], "finished": bool(t["finished_at"]),
+                         "passengers": [p["name"] for p in pas],
+                         "price_cents": self.seat_price(me["id"], parse_date(t["date"]), t["direction"])})
+        settings = self.db.ensure_driver_settings(me["id"])
+        res, error = None, None
+        legs = self.legs(me["id"], a, b)
+        if legs:
+            try:
+                calc = calculate(legs, settings)
+                res = {"total_cents": calc["total_cents"], "driver_cents": calc["driver_cents"], "mode": calc["mode"],
+                       "people": [{"name": p["name"], "user_id": p["user_id"], "rides": p["ride_count"],
+                                   "cents": p["cents"]} for p in calc["people"]]}
+            except ValueError:
+                error = "Заполни пробег, расход и цену литра во вкладке «Расчёт», чтобы видеть суммы"
+        return {"trips": rows, "done": sum(1 for t in rows if t["status"] == "departed"), "result": res,
+                "error": error, "counts_self": bool(settings["driver_counts_self"]) if settings["mode"] == "per_day"
+                else bool(settings["driver_pays"])}
 
     def driver_overview(self, me: dict) -> dict:
         if not me["is_driver"]:
@@ -549,8 +673,17 @@ class Service:
             raise ApiError(str(e))
         return result, legs, a.isoformat(), b.isoformat(), params
 
+    def _remember(self, me: dict, params: dict) -> None:
+        """Запоминаем цифры расчёта: они нужны для сумм в кабинете и подставятся в следующий раз."""
+        save = {k: params[k] for k in ("distance", "rate", "price", "driver_pays", "driver_counts_self") if k in params}
+        if "daily_cost_cents" in params:
+            save["daily_cost"] = str(params["daily_cost_cents"] / 100)
+        if save:
+            self.save_settings(me, save)
+
     def calc_preview(self, me: dict, body: dict) -> dict:
-        result, legs, a, b, _ = self._calc(me, body)
+        result, legs, a, b, params = self._calc(me, body)
+        self._remember(me, params)
         result["unconfirmed"] = len(self.unconfirmed(me["id"], a, b))
         overlap = self.db.all("SELECT date_from, date_to FROM settlements WHERE driver_id = ? AND date_from <= ? "
                               "AND date_to >= ? ORDER BY date_from", me["id"], b, a)
@@ -572,12 +705,7 @@ class Service:
 
     async def calc_send(self, me: dict, body: dict) -> dict:
         result, legs, a, b, params = self._calc(me, body)
-        # запоминаем цифры, чтобы в следующий раз подставить
-        save = {k: params[k] for k in ("distance", "rate", "price", "driver_pays", "driver_counts_self") if k in params}
-        if "daily_cost_cents" in params:
-            save["daily_cost"] = str(params["daily_cost_cents"] / 100)
-        if save:
-            self.save_settings(me, save)
+        self._remember(me, params)
         sid = self.db.run("INSERT INTO settlements (driver_id, date_from, date_to, mode, params, total_cents, driver_cents, "
                           "created_at) VALUES (?,?,?,?,?,?,?,?)", me["id"], a, b, result["mode"],
                           json.dumps(params, ensure_ascii=False), result["total_cents"], result["driver_cents"],
@@ -789,6 +917,9 @@ def create_app(db: DB, notifier: Notifier, svc: Service | None = None) -> web.Ap
     post("/api/unbook", svc.unbook, True)
     post("/api/trip/time", svc.set_time, True)
     post("/api/trip/depart", svc.depart, True)
+    post("/api/trip/finish", svc.finish, True)
+    post("/api/trip/location", svc.post_location)
+    get("/api/trip/location", lambda me, q: svc.get_location(me, q.get("trip_id")))
     post("/api/trip/cancel", svc.cancel, True)
     post("/api/trip/reopen", svc.reopen, True)
     post("/api/trip/confirm", svc.confirm, True)

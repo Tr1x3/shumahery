@@ -13,7 +13,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
                            WebAppInfo)
 
 import config
-from api import Notifier, Service
+from api import ApiError, Notifier, Service
 from auth import display_name
 from db import DB
 from fmt import add_days, direction_label, fmt_day_word, money, now, today
@@ -22,6 +22,10 @@ log = logging.getLogger("bot")
 
 BTN_DEPART = "🚗 Выехал"
 BTN_WHO = "📋 Кто едет"
+BTN_FINISH = "🏁 Приехали"
+LIVE_HINT = ("📍 Чтобы пассажиры видели машину на карте, открой приложение — геолокация включится сама. "
+             "Если хочешь, чтобы было видно и при выключенном экране: 📎 → Геопозиция → «Транслировать геопозицию» "
+             "в этом чате. Беру её только пока поездка идёт.")
 SPLIT_HOUR = 13  # до 13:00 «Выехал» = в колледж, после — обратно
 
 
@@ -97,7 +101,8 @@ class BotNotifier(Notifier):
 
 
 def driver_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_DEPART), KeyboardButton(text=BTN_WHO)]],
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_DEPART), KeyboardButton(text=BTN_FINISH)],
+                                         [KeyboardButton(text=BTN_WHO)]],
                                resize_keyboard=True, is_persistent=True)
 
 
@@ -216,7 +221,36 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
         res = await svc.mark_departed(trip)
         n = len(db.passengers(trip["id"]))
         await message.answer(f"✅ Выехал {direction_label(direction).lower()}. Пассажиров: {n}. "
-                             f"Уведомления получили: {res['notified']}. Хорошей дороги!")
+                             f"Уведомления получили: {res['notified']}. Хорошей дороги!\n\n{LIVE_HINT}",
+                             reply_markup=notifier.app_button("🗺 Открыть карту"))
+
+    @r.message(F.text == BTN_FINISH)
+    async def finish(message: Message):
+        user = active(message)
+        if not user or not user["is_driver"]:
+            return await message.answer("Эта кнопка только для водителей.")
+        trip = db.one("SELECT * FROM trips WHERE driver_id = ? AND status = 'departed' AND finished_at IS NULL "
+                      "ORDER BY departed_at DESC LIMIT 1", user["id"])
+        if not trip:
+            return await message.answer("Сейчас нет поездки в пути. Сначала «🚗 Выехал».")
+        res = await svc.finish_trip(trip)
+        await message.answer(f"🏁 Поездка завершена ({direction_label(trip['direction']).lower()}). "
+                             f"Геолокация больше не показывается. Сообщение получили: {res['notified']}.\n"
+                             "Если включал трансляцию геопозиции — её можно остановить в чате.")
+
+    async def take_location(message: Message):
+        user = active(message)
+        if not user or not user["is_driver"] or not message.location:
+            return
+        try:
+            svc.save_location(user["id"], message.location.latitude, message.location.longitude,
+                              message.location.horizontal_accuracy, message.location.heading)
+        except ApiError:
+            if message.location.live_period and not message.edit_date:
+                await message.answer("Поездки в пути сейчас нет — геопозицию не сохраняю. Сначала «🚗 Выехал».")
+
+    r.message.register(take_location, F.location)
+    r.edited_message.register(take_location, F.location)
 
     @r.message(F.text == BTN_WHO)
     @r.message(Command("who"))
