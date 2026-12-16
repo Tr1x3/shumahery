@@ -30,7 +30,8 @@
 html, body { margin: 0; background: var(--bg); color: var(--ink); font: 500 15px/1.45 var(--font); -webkit-font-smoothing: antialiased; }
 body { min-height: 100vh; padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
 button { font: inherit; color: inherit; }
-#app { max-width: 520px; margin: 0 auto; padding: 14px 14px 10px; }
+/* в режиме Fullscreen Telegram кладёт свои кнопки поверх страницы — отступаем на их высоту */
+#app { max-width: 520px; margin: 0 auto; padding: calc(14px + var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)) 14px 10px; }
 .num { font-variant-numeric: tabular-nums; }
 .muted { color: var(--ink-2); }
 .faint { color: var(--ink-3); }
@@ -266,7 +267,7 @@ input[type="time"].huge { font-size: 52px; font-weight: 800; letter-spacing: -.0
 .picklist button.item:hover { background: var(--surface-2); }
 
 /* ── тост ──────────────────────────────────── */
-#toast { position: fixed; left: 50%; top: calc(12px + env(safe-area-inset-top)); transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 11px 16px; border-radius: 14px; font-size: 14px; font-weight: 700; z-index: 50; max-width: calc(100vw - 28px); display: flex; gap: 8px; align-items: center; animation: drop .22s cubic-bezier(.2, .9, .3, 1); box-shadow: 0 10px 30px -12px #0008; }
+#toast { position: fixed; left: 50%; top: calc(12px + env(safe-area-inset-top) + var(--tg-content-safe-area-inset-top, 0px)); transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 11px 16px; border-radius: 14px; font-size: 14px; font-weight: 700; z-index: 50; max-width: calc(100vw - 28px); display: flex; gap: 8px; align-items: center; animation: drop .22s cubic-bezier(.2, .9, .3, 1); box-shadow: 0 10px 30px -12px #0008; }
 #toast.err { background: var(--stop); color: #fff; }
 #toast .ico { width: 18px; height: 18px; }
 @keyframes drop { from { transform: translate(-50%, -20px); opacity: 0; } }

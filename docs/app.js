@@ -20,7 +20,9 @@ function cleanApi(raw) {
 }
 let API = cleanApi(params.get('api'));
 if (API) localStorage.setItem('api', API); else API = cleanApi(localStorage.getItem('api'));
-if (!API && location.pathname.startsWith('/app')) API = location.origin;
+// приложение открыто прямо с сервера (https://сервер/app/) — значит, сервер тут же
+if (location.pathname.startsWith('/app') && location.protocol === 'https:') API = location.origin;
+else if (!API && location.pathname.startsWith('/app')) API = location.origin;
 const apiHost = () => { try { return new URL(API).host; } catch (_) { return API; } };
 
 const S = { me: null, tab: 'trips', date: null, dir: null, days: [], period: 'this_week', calcBody: null, calc: null, calcParams: null };
