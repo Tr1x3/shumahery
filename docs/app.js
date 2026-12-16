@@ -175,6 +175,7 @@ async function renderTrips(root) {
   if (!S.dir) S.dir = S.date === S.me.today && new Date().getHours() >= 13 ? 'back' : 'to';
 
   const sch = await api('/api/schedule?date=' + S.date);
+  const tip = homeTip();
   root.append(pageTop('Шумахеры', dayWord(S.date), S.date === S.me.today || dayWord(S.date) === 'Завтра' ? h('div', { class: 'muted sm', style: { paddingBottom: '4px' } }, dateLabel(S.date)) : null));
 
   const strip = h('div', { class: 'days' }, S.days.map((d) => {
@@ -187,6 +188,7 @@ async function renderTrips(root) {
     }, h('span', { class: 'wd' }, WD[dt.getDay()]), h('span', { class: 'dn' }, dt.getDate()), h('span', { class: 'mark' }), early ? icon('lock', 'lock') : null);
   }));
   root.append(strip);
+  if (tip) root.append(tip);
   requestAnimationFrame(() => { const on = strip.querySelector('.on'); if (on) strip.scrollLeft = on.offsetLeft - strip.clientWidth / 2 + on.clientWidth / 2; });
 
   root.append(h('div', { class: 'seg' }, sch.directions.map((d) => {
@@ -630,13 +632,63 @@ function myCar(root, c, p) {
   } else root.append(empty('car', 'В этот период ты никого не возил'));
 }
 
+// ───────────────────────────────────────────── иконка на экране «Домой»
+const HOME_LINK = `tg://resolve?domain=${BOT}&startapp`;
+const Home = {
+  status: 'unknown',
+  native() { return !!(tg && tg.addToHomeScreen && tg.isVersionAtLeast && tg.isVersionAtLeast('8.0')); },
+  check() {
+    if (!this.native() || !tg.checkHomeScreenStatus) { this.status = 'unsupported'; return; }
+    try { tg.checkHomeScreenStatus((s) => { this.status = s || 'unknown'; }); } catch (_) { this.status = 'unsupported'; }
+    try { tg.onEvent('homeScreenAdded', () => { this.status = 'added'; buzz(); toast('Готово — иконка на экране «Домой»'); render(); }); } catch (_) {}
+  },
+  add() {
+    // Telegram умеет сам (Android и новые версии на iPhone) — тогда одно нажатие
+    if (this.native() && this.status !== 'unsupported') { try { tg.addToHomeScreen(); return; } catch (_) {} }
+    homeSheet();
+  },
+};
+const isIOS = () => (tg && tg.platform && tg.platform !== 'unknown' ? tg.platform === 'ios' : /iPhone|iPad|iPod/.test(navigator.userAgent));
+
+function homeSheet() {
+  const step = (n, ...text) => h('div', { class: 'step' }, h('span', { class: 'n' }, n), h('div', {}, ...text));
+  const link = h('button', { class: 'copyrow', onclick: () => copy(HOME_LINK, link) },
+    h('div', { style: { minWidth: 0 } }, h('div', { class: 'k' }, 'Ссылка — нажми, чтобы скопировать'), h('div', { class: 'v sm ellipsis' }, HOME_LINK)), icon('copy'));
+  const body = isIOS()
+    ? h('div', { class: 'stack' },
+      step(1, 'Скопируй ссылку:'), link,
+      step(2, 'Открой приложение ', h('b', {}, '«Команды»'), ' (Shortcuts) → ', h('b', {}, '«+»'), ' справа вверху.'),
+      step(3, h('b', {}, '«Добавить действие»'), ' → найди ', h('b', {}, '«Открыть URL»'), ' → нажми на синее «URL» и вставь ссылку.'),
+      step(4, 'Нажми на название вверху → ', h('b', {}, '«Переименовать»'), ' → «Шумахеры». Там же можно выбрать значок.'),
+      step(5, 'Ещё раз на название → ', h('b', {}, '«На экран „Домой“»'), ' → ', h('b', {}, '«Добавить»'), '.'),
+      h('div', { class: 'note' }, icon('check'), h('span', {}, 'Иконка откроет Telegram сразу в «Шумахерах».')))
+    : h('div', { class: 'stack' },
+      step(1, 'Нажми ', h('b', {}, '⋮'), ' справа вверху этого окна.'),
+      step(2, 'Выбери ', h('b', {}, '«Добавить на главный экран»'), '.'),
+      h('div', { class: 'muted sm' }, 'Если такого пункта нет — обнови Telegram или сделай ярлык из этой ссылки:'), link);
+  sheet('На экран «Домой»', 'Чтобы открывать поездки одним нажатием', body);
+}
+
+function homeTip() {
+  if (Home.status === 'added' || localStorage.getItem('homeTip') === 'done') return null;
+  const el = h('div', { class: 'hometip' },
+    h('div', { class: 'ic' }, icon('plus')),
+    h('div', { class: 'grow' }, h('b', {}, 'Добавь на экран «Домой»'), h('div', { class: 'muted sm' }, 'Поездки — в одно нажатие')),
+    h('button', { class: 'btn small', onclick: () => Home.add() }, 'Добавить'),
+    h('button', { class: 'x', 'aria-label': 'Скрыть', onclick: () => { localStorage.setItem('homeTip', 'done'); el.remove(); } }, icon('x')));
+  return el;
+}
+
 function cabinetSettings(root, u) {
   root.append(section('Настройки'));
   const notify = h('input', { type: 'checkbox', checked: u.notify === 'all', onchange: (e) => act(() => api('/api/me', { notify: e.target.checked ? 'all' : 'mine' }).then(loadMe), 'Сохранено') });
   root.append(h('div', { class: 'card' },
     switchEl('Сообщения обо всех поездках', 'Если выключить — только о тех, куда ты записан', notify),
     h('div', { class: 'row spread', style: { marginTop: '8px' } }, h('div', {}, h('div', { class: 'muted sm' }, 'Имя для других'), h('b', {}, u.name)),
-      h('button', { class: 'btn small', onclick: renameSelf }, icon('pen'), 'Изменить'))));
+      h('button', { class: 'btn small', onclick: renameSelf }, icon('pen'), 'Изменить')),
+    h('div', { class: 'row spread', style: { marginTop: '12px' } },
+      h('div', {}, h('div', { class: 'muted sm' }, 'Иконка на телефоне'), h('b', {}, Home.status === 'added' ? 'Уже на экране «Домой»' : 'Открывать одним нажатием')),
+      h('button', { class: 'btn small', onclick: () => Home.add() }, icon('plus'), Home.status === 'added' ? 'Ещё раз' : 'Добавить'))));
 }
 
 function bill(b) {
@@ -886,6 +938,7 @@ async function boot() {
   // вне Telegram нет подписи initData — к серверу даже не обращаемся
   if (!(tg && tg.initData) && !DEV_USER) { $('app').replaceChildren(outsideTelegram()); $('tabs').hidden = true; return; }
   if (!API) return gate('plug', 'Не знаю, где сервер', 'Открой приложение кнопкой «Поездки» в чате с ботом — в ней есть адрес сервера. Потом будет открываться и так.');
+  Home.check();
   try { await loadMe(); }
   catch (e) { $('app').replaceChildren(errorGate(e)); $('tabs').hidden = true; return; }
   if (params.get('tab')) S.tab = params.get('tab');
