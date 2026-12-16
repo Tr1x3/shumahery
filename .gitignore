@@ -7,3 +7,9 @@ backend/*.pdf
 __pycache__/
 .pytest_cache/
 *.apk
+starosta/backend/.env
+starosta/backend/*.db
+starosta/backend/*.db-*
+starosta/backend/.venv/
+starosta/backend/.bot.lock
+starosta/backend/*.xlsx
