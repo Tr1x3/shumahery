@@ -633,18 +633,28 @@ function myCar(root, c, p) {
 }
 
 // ───────────────────────────────────────────── иконка на экране «Домой»
-const HOME_LINK = `tg://resolve?domain=${BOT}&startapp`;
+// Ссылка для иконки с меткой «home»: открыли с неё — значит, иконка на этом телефоне уже есть
+const HOME_LINK = `tg://resolve?domain=${BOT}&startapp=home`;
 const Home = {
-  status: 'unknown',
+  status: localStorage.getItem('homeAdded') ? 'added' : 'unknown',
   native() { return !!(tg && tg.addToHomeScreen && tg.isVersionAtLeast && tg.isVersionAtLeast('8.0')); },
+  added() { return this.status === 'added'; },
+  markAdded() {
+    if (this.added()) return;
+    this.status = 'added';
+    localStorage.setItem('homeAdded', '1');
+    document.querySelectorAll('.hometip').forEach((el) => el.remove());  // прячем подсказку сразу, без перерисовки
+  },
   check() {
-    if (!this.native() || !tg.checkHomeScreenStatus) { this.status = 'unsupported'; return; }
-    try { tg.checkHomeScreenStatus((s) => { this.status = s || 'unknown'; }); } catch (_) { this.status = 'unsupported'; }
-    try { tg.onEvent('homeScreenAdded', () => { this.status = 'added'; buzz(); toast('Готово — иконка на экране «Домой»'); render(); }); } catch (_) {}
+    const start = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || params.get('tgWebAppStartParam');
+    if (start === 'home') this.markAdded();
+    if (!this.native() || !tg.checkHomeScreenStatus) { if (!this.added()) this.status = 'unsupported'; return; }
+    try { tg.checkHomeScreenStatus((st) => { if (st === 'added') this.markAdded(); else if (!this.added()) this.status = st || 'unknown'; }); } catch (_) {}
+    try { tg.onEvent('homeScreenAdded', () => { this.markAdded(); buzz(); toast('Готово — иконка на экране «Домой»'); }); } catch (_) {}
   },
   add() {
     // Telegram умеет сам (Android и новые версии на iPhone) — тогда одно нажатие
-    if (this.native() && this.status !== 'unsupported') { try { tg.addToHomeScreen(); return; } catch (_) {} }
+    if (this.native() && this.status !== 'unsupported' && !this.added()) { try { tg.addToHomeScreen(); return; } catch (_) {} }
     homeSheet();
   },
 };
@@ -670,7 +680,7 @@ function homeSheet() {
 }
 
 function homeTip() {
-  if (Home.status === 'added' || localStorage.getItem('homeTip') === 'done') return null;
+  if (Home.added() || localStorage.getItem('homeTip') === 'done') return null;
   const el = h('div', { class: 'hometip' },
     h('div', { class: 'ic' }, icon('plus')),
     h('div', { class: 'grow' }, h('b', {}, 'Добавь на экран «Домой»'), h('div', { class: 'muted sm' }, 'Поездки — в одно нажатие')),
@@ -687,8 +697,8 @@ function cabinetSettings(root, u) {
     h('div', { class: 'row spread', style: { marginTop: '8px' } }, h('div', {}, h('div', { class: 'muted sm' }, 'Имя для других'), h('b', {}, u.name)),
       h('button', { class: 'btn small', onclick: renameSelf }, icon('pen'), 'Изменить')),
     h('div', { class: 'row spread', style: { marginTop: '12px' } },
-      h('div', {}, h('div', { class: 'muted sm' }, 'Иконка на телефоне'), h('b', {}, Home.status === 'added' ? 'Уже на экране «Домой»' : 'Открывать одним нажатием')),
-      h('button', { class: 'btn small', onclick: () => Home.add() }, icon('plus'), Home.status === 'added' ? 'Ещё раз' : 'Добавить'))));
+      h('div', {}, h('div', { class: 'muted sm' }, 'Иконка на телефоне'), h('b', {}, Home.added() ? 'Уже на экране «Домой»' : 'Открывать одним нажатием')),
+      h('button', { class: 'btn small', onclick: () => (Home.added() ? homeSheet() : Home.add()) }, icon('plus'), Home.added() ? 'Ещё раз' : 'Добавить'))));
 }
 
 function bill(b) {
