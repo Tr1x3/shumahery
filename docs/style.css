@@ -159,9 +159,9 @@ button { font: inherit; color: inherit; }
 .map-info { padding: 8px 12px; font-size: 13px; font-weight: 700; color: var(--ink-2); }
 .carpin { background: none; border: 0; transition: transform 4.5s linear; }  /* плавно едет между точками */
 .zooming .carpin, .leaflet-zoom-anim .carpin { transition: none; }
-.carpin-halo { position: absolute; inset: 6px; border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--accent) 38%, transparent) 0 40%, transparent 70%); animation: halo 2.4s ease-out infinite; }
+.carpin-halo { position: absolute; inset: 18px; border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--accent) 34%, transparent) 0 35%, transparent 70%); animation: halo 2.4s ease-out infinite; }
 .carpin-rot { position: absolute; inset: 0; display: grid; place-items: center; transition: transform .9s ease; }
-.car-top { width: 30px; height: 49px; overflow: visible; }
+.car-top { width: 34px; height: 88px; overflow: visible; filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 45%, transparent)); }
 @keyframes halo { 0% { transform: scale(.55); opacity: .9; } 100% { transform: scale(1.25); opacity: 0; } }
 .leaflet-container { font: inherit; background: #1b1b1b; }
 .tiles-dark { filter: invert(1) hue-rotate(180deg) brightness(.9) contrast(.85) saturate(.6); }
