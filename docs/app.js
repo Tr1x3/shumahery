@@ -5,10 +5,23 @@ const tg = window.Telegram && window.Telegram.WebApp;
 const params = new URLSearchParams(location.search);
 const DEV_USER = params.get('dev');
 
-let API = params.get('api') || '';
-if (API) localStorage.setItem('api', API); else API = localStorage.getItem('api') || '';
+const BOT = 'Shumahery_bot';
+const APP_LINK = `https://t.me/${BOT}?startapp`;
+
+// Адрес сервера: из ?api=, иначе запомненный. Telegram может дописать к ссылке свои параметры —
+// поэтому берём только https://хост[:порт][/путь], без ?… и #…
+function cleanApi(raw) {
+  if (!raw) return '';
+  try {
+    const u = new URL(String(raw).split(/[?#]/)[0]);
+    if (u.protocol !== 'https:' && !/^(localhost|127\.0\.0\.1)$/.test(u.hostname)) return '';
+    return u.origin + u.pathname.replace(/\/+$/, '');
+  } catch (_) { return ''; }
+}
+let API = cleanApi(params.get('api'));
+if (API) localStorage.setItem('api', API); else API = cleanApi(localStorage.getItem('api'));
 if (!API && location.pathname.startsWith('/app')) API = location.origin;
-API = API.replace(/\/$/, '');
+const apiHost = () => { try { return new URL(API).host; } catch (_) { return API; } };
 
 const S = { me: null, tab: 'trips', date: null, dir: null, days: [], period: 'this_week', calcBody: null, calc: null, calcParams: null };
 
@@ -113,7 +126,7 @@ async function api(path, body) {
   if (DEV_USER) headers['X-Dev-User'] = DEV_USER;
   let r;
   try { r = await fetch(API + path, { method: body ? 'POST' : 'GET', headers, body: body ? JSON.stringify(body) : undefined }); }
-  catch (_) { const e = new Error('Сервер не отвечает. Возможно, он выключен — попробуй чуть позже.'); e.offline = true; throw e; }
+  catch (_) { const e = new Error(`Сервер ${apiHost()} не отвечает. Возможно, он выключен — попробуй чуть позже.`); e.offline = true; throw e; }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(data.error || 'Ошибка ' + r.status); e.status = r.status; throw e; }
   return data;
@@ -810,7 +823,7 @@ async function render() {
   renderTabs();
   const root = h('div', {});
   try { await tab.fn(root); }
-  catch (e) { root.replaceChildren(gateEl(e.offline ? 'plug' : 'alert', e.offline ? 'Нет связи с сервером' : 'Что-то пошло не так', e.message, true)); }
+  catch (e) { root.replaceChildren(errorGate(e)); }
   if (my !== seq) return;
   const y = window.scrollY;
   $('app').replaceChildren(root);
@@ -825,6 +838,20 @@ function gateEl(ic, title, text, retry) {
 }
 const gate = (...a) => { $('app').replaceChildren(gateEl(...a)); $('tabs').hidden = true; };
 
+// Разные беды — разные экраны, чтобы было понятно, что не так
+function errorGate(e) {
+  if (e.status === 401) return outsideTelegram('Telegram не подтвердил, кто ты. Закрой приложение и открой его заново из чата с ботом.');
+  if (e.status === 403) return gateEl('lock', 'Доступа пока нет', e.message, false);
+  if (e.offline) return gateEl('plug', 'Нет связи с сервером', e.message, true);
+  return gateEl('alert', 'Ошибка сервера', `${e.message}${e.status ? ` (код ${e.status})` : ''} · ${apiHost()}`, true);
+}
+
+function outsideTelegram(text) {
+  const el = gateEl('car', 'Шумахеры', text || 'Приложение работает только внутри Telegram.', false);
+  el.append(h('a', { class: 'btn primary', href: APP_LINK, style: { width: 'auto', marginTop: '6px', textDecoration: 'none' } }, 'Открыть в Telegram'));
+  return el;
+}
+
 function applyTheme() {
   const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
   try { tg.setHeaderColor(bg); tg.setBackgroundColor(bg); tg.setBottomBarColor && tg.setBottomBarColor(bg); } catch (_) {}
@@ -833,10 +860,11 @@ function applyTheme() {
 async function boot() {
   applyTheme();
   if (tg) { tg.ready(); tg.expand(); try { tg.disableVerticalSwipes && tg.disableVerticalSwipes(); } catch (_) {} }
-  if (!(tg && tg.initData) && !DEV_USER) return gate('car', 'Шумахеры', 'Открой приложение кнопкой «Поездки» в чате с ботом.');
-  if (!API) return gate('plug', 'Не знаю, где сервер', 'Открой приложение кнопкой в чате с ботом — в ней есть адрес.');
+  // вне Telegram нет подписи initData — к серверу даже не обращаемся
+  if (!(tg && tg.initData) && !DEV_USER) { $('app').replaceChildren(outsideTelegram()); $('tabs').hidden = true; return; }
+  if (!API) return gate('plug', 'Не знаю, где сервер', 'Открой приложение кнопкой «Поездки» в чате с ботом — в ней есть адрес сервера. Потом будет открываться и так.');
   try { await loadMe(); }
-  catch (e) { return gate(e.status === 403 ? 'lock' : 'plug', e.status === 403 ? 'Доступа пока нет' : 'Нет связи с сервером', e.message, e.status !== 403); }
+  catch (e) { $('app').replaceChildren(errorGate(e)); $('tabs').hidden = true; return; }
   if (params.get('tab')) S.tab = params.get('tab');
   render();
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.tab === 'trips' && !closeSheet) render(); });
