@@ -155,7 +155,7 @@ button { font: inherit; color: inherit; }
 .item + .item { border-top: 1px solid var(--line); }
 .week .item { padding: 10px 12px; }
 .mapcard { margin: 12px 0 4px; border-radius: var(--r-md); overflow: hidden; background: var(--surface-2); }
-.map { height: 210px; background: #1b1b1b; }
+.map { height: 210px; background: #e8e4dc; }
 .map-info { padding: 8px 12px; font-size: 13px; font-weight: 700; color: var(--ink-2); }
 .carpin { background: none; border: 0; transition: transform 4.5s linear; }  /* плавно едет между точками */
 .zooming .carpin, .leaflet-zoom-anim .carpin { transition: none; }
@@ -163,8 +163,7 @@ button { font: inherit; color: inherit; }
 .carpin-rot { position: absolute; inset: 0; display: grid; place-items: center; transition: transform .9s ease; }
 .car-top { width: 34px; height: 88px; overflow: visible; filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 45%, transparent)); }
 @keyframes halo { 0% { transform: scale(.55); opacity: .9; } 100% { transform: scale(1.25); opacity: 0; } }
-.leaflet-container { font: inherit; background: #1b1b1b; }
-.tiles-dark { filter: invert(1) hue-rotate(180deg) brightness(.9) contrast(.85) saturate(.6); }
+.leaflet-container { font: inherit; background: #e8e4dc; }
 .leaflet-control-attribution { background: rgba(0,0,0,.55) !important; color: #aaa !important; font-size: 9px; }
 .leaflet-control-attribution a { color: #ccc !important; }
 .ticket-status { flex-wrap: wrap; }

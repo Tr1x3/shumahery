@@ -393,7 +393,7 @@ async function updateMap(tripId, m) {
   if (!m.map) {
     m.map = L.map(m.box, { zoomControl: false, attributionControl: true }).setView(pos, 15);
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19, className: 'tiles-dark', attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(m.map);
+      maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(m.map);
     m.marker = L.marker(pos, { icon: L.divIcon({ className: 'carpin', html: '<div class="carpin-halo"></div><div class="carpin-rot">' + CAR_SVG + '</div>', iconSize: [88, 88], iconAnchor: [44, 44] }), keyboard: false }).addTo(m.map);
     // во время зума машинка не «едет», а сразу встаёт на место
     m.map.on('zoomstart', () => m.box.classList.add('zooming'));
