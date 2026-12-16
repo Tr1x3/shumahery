@@ -259,8 +259,15 @@ function ticket(t, sch, dir) {
 function driverControls(t, foot) {
   if (t.is_my_trip && t.status === 'open' && t.date === S.me.today) foot.append(swipe('Свайпни — я выехал', () => depart(t)));
   if (t.status === 'departed' && !t.finished && t.date === S.me.today) {
-    if (t.is_my_trip && !(Track.tripId === t.trip_id && Track.on)) {
-      foot.append(h('button', { class: 'btn ghost', onclick: () => Track.start(t.trip_id) }, icon('pin'), 'Включить геолокацию'));
+    if (t.is_my_trip && t.tg_live) {
+      foot.append(h('div', { class: 'note go' }, icon('pin'), h('span', {}, 'Трансляция из Telegram идёт — пассажиры видят машину, даже если свернёшь Telegram.')));
+    } else if (t.is_my_trip) {
+      foot.append(h('div', { class: 'note' }, icon('alert'), h('span', {},
+        'Сейчас машину видно, только пока открыто приложение. Чтобы было видно и в фоне — один раз включи в чате с ботом: 📎 → Геопозиция → «Транслировать» → «Пока не выключу». Берём её только в пути.')));
+      foot.append(h('div', { class: 'grid2' },
+        h('button', { class: 'btn ghost', onclick: () => (tg && tg.close ? tg.close() : null) }, 'Перейти в чат'),
+        Track.tripId === t.trip_id && Track.on ? h('button', { class: 'btn ghost', disabled: true }, icon('pin'), 'Гео из приложения')
+          : h('button', { class: 'btn ghost', onclick: () => Track.start(t.trip_id) }, icon('pin'), 'Гео из приложения')));
     }
     foot.append(h('button', { class: 'btn primary', onclick: () => finishTrip(t) }, icon('flag'), 'Завершить поездку'));
   }

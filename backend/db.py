@@ -63,6 +63,14 @@ CREATE TABLE IF NOT EXISTS trip_location (
     updated_at  INTEGER NOT NULL
 );
 
+-- Включена ли у водителя трансляция геопозиции в Telegram. Координаты тут НЕ хранятся —
+-- только до какого момента идёт трансляция и когда была последняя точка.
+CREATE TABLE IF NOT EXISTS driver_live (
+    user_id     INTEGER PRIMARY KEY REFERENCES users(id),
+    live_until  INTEGER NOT NULL,
+    seen_at     INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS bookings (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id     INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,

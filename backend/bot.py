@@ -13,7 +13,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
                            WebAppInfo)
 
 import config
-from api import ApiError, Notifier, Service
+from api import LIVE_HOWTO, ApiError, Notifier, Service
 from auth import display_name
 from db import DB
 from fmt import add_days, direction_label, fmt_day_word, money, now, today
@@ -23,9 +23,7 @@ log = logging.getLogger("bot")
 BTN_DEPART = "🚗 Выехал"
 BTN_WHO = "📋 Кто едет"
 BTN_FINISH = "🏁 Приехали"
-LIVE_HINT = ("📍 Чтобы пассажиры видели машину на карте, открой приложение — геолокация включится сама. "
-             "Если хочешь, чтобы было видно и при выключенном экране: 📎 → Геопозиция → «Транслировать геопозицию» "
-             "в этом чате. Беру её только пока поездка идёт.")
+FOREVER = 0x7FFFFFFF  # «Пока не выключу» в Telegram
 SPLIT_HOUR = 13  # до 13:00 «Выехал» = в колледж, после — обратно
 
 
@@ -221,7 +219,9 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
         res = await svc.mark_departed(trip)
         n = len(db.passengers(trip["id"]))
         await message.answer(f"✅ Выехал {direction_label(direction).lower()}. Пассажиров: {n}. "
-                             f"Уведомления получили: {res['notified']}. Хорошей дороги!\n\n{LIVE_HINT}",
+                             f"Уведомления получили: {res['notified']}. Хорошей дороги!\n\n"
+                             + ("📍 Трансляция геопозиции идёт — пассажиры видят машину, Telegram можно сворачивать."
+                                if svc.tg_live(user["id"]) else "📍 " + LIVE_HOWTO),
                              reply_markup=notifier.app_button("🗺 Открыть карту"))
 
     @r.message(F.text == BTN_FINISH)
@@ -240,14 +240,33 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
 
     async def take_location(message: Message):
         user = active(message)
-        if not user or not user["is_driver"] or not message.location:
+        loc = message.location
+        if not user or not user["is_driver"] or not loc:
             return
+        first = not message.edit_date
+        if loc.live_period:
+            start = int(message.date.timestamp())
+            until = 2**31 - 1 if loc.live_period >= FOREVER else start + loc.live_period
+            svc.note_live(user["id"], until)
         try:
-            svc.save_location(user["id"], message.location.latitude, message.location.longitude,
-                              message.location.horizontal_accuracy, message.location.heading)
+            # координаты берём только когда водитель «В пути»; иначе save_location откажет, и точка пропадёт
+            svc.save_location(user["id"], loc.latitude, loc.longitude, loc.horizontal_accuracy, loc.heading)
+            if first:
+                await message.answer("📍 Пассажиры видят машину на карте. Telegram можно сворачивать.")
         except ApiError:
-            if message.location.live_period and not message.edit_date:
-                await message.answer("Поездки в пути сейчас нет — геопозицию не сохраняю. Сначала «🚗 Выехал».")
+            if first and loc.live_period:
+                await message.answer("📍 Трансляция включена. Пассажиры увидят машину только когда ты «В пути» — "
+                                     "после «🚗 Выехал» и до «🏁 Приехали». В остальное время координаты не сохраняю.")
+            elif first:
+                await message.answer("Это разовая точка. Нужна «Трансляция геопозиции»:\n" + LIVE_HOWTO)
+
+    @r.message(Command("geo"))
+    async def geo(message: Message):
+        user = active(message)
+        if not user or not user["is_driver"]:
+            return await message.answer("Это для водителей.")
+        state = "✅ Сейчас трансляция включена." if svc.tg_live(user["id"]) else "⚪️ Сейчас трансляция выключена."
+        await message.answer(f"{state}\n\n{LIVE_HOWTO}")
 
     r.message.register(take_location, F.location)
     r.edited_message.register(take_location, F.location)

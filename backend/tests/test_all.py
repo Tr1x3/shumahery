@@ -13,7 +13,7 @@ os.environ["ADMIN_IDS"] = "1"
 
 import config  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
-from api import Notifier, create_app  # noqa: E402
+from api import Notifier, Service, create_app  # noqa: E402
 from auth import sign_init_data, validate_init_data  # noqa: E402
 from calc import calc_fuel, calc_per_day  # noqa: E402
 from db import DB  # noqa: E402
@@ -385,3 +385,41 @@ async def test_driver_cabinet_shows_own_car(env):
     assert set(people.values()) == {450} and car["result"]["driver_cents"] == 450
     # у пассажира блока машины нет
     assert "my_car" not in await call(20, f"/api/cabinet?from={d}&to={d}")
+
+
+async def test_telegram_live_location_only_in_trip(env):
+    """Трансляция из Telegram: точки берём только «в пути», вне поездки ничего не хранится."""
+    import datetime as dt
+    from types import SimpleNamespace
+    import bot as botmod
+    db, n, call = env
+    svc = Service(db, n)
+    router = botmod.build_router(db, svc, SimpleNamespace(app_button=lambda *a: None))
+    take = next(h.callback for h in router.edited_message.handlers if h.callback.__name__ == "take_location")
+    answers = []
+
+    def msg(lat, edit=True, period=botmod.FOREVER):
+        async def answer(text, **_):
+            answers.append(text)
+        return SimpleNamespace(from_user=SimpleNamespace(id=10), edit_date=1 if edit else None,
+                               date=dt.datetime.now(dt.timezone.utc), answer=answer,
+                               location=SimpleNamespace(latitude=lat, longitude=27.5, horizontal_accuracy=5,
+                                                        heading=90, live_period=period))
+
+    d = today().isoformat()
+    # водитель включил трансляцию дома — координат нет, но факт трансляции запомнен
+    await take(msg(53.1, edit=False))
+    assert svc.tg_live(10) and "не сохраняю" in answers[-1]
+    assert db.one("SELECT COUNT(*) AS c FROM trip_location")["c"] == 0
+    # выехал — следующая точка из фона попадает на карту
+    await call(20, "/api/book", {"driver_id": 10, "date": d, "direction": "to"})
+    r = await call(10, "/api/trip/depart", {"date": d, "direction": "to"})
+    await take(msg(53.2))
+    loc = await call(20, f"/api/trip/location?trip_id={r['trip_id']}")
+    assert loc["location"]["lat"] == 53.2
+    sch = await call(10, f"/api/schedule?date={d}")
+    assert next(x for x in sch["directions"][0]["trips"] if x["driver_id"] == 10)["tg_live"] is True
+    # приехал — точки снова отбрасываются
+    await call(10, "/api/trip/finish", {"date": d, "direction": "to"})
+    await take(msg(53.3))
+    assert db.one("SELECT COUNT(*) AS c FROM trip_location")["c"] == 0

@@ -68,6 +68,11 @@ def _direction(value) -> str:
     return value
 
 
+LIVE_HOWTO = ("Чтобы машину было видно, даже когда Telegram свёрнут или закрыт, один раз включи трансляцию "
+              "в чате с ботом: 📎 → Геопозиция → «Транслировать геопозицию» → «Пока не выключу».\n"
+              "Бот берёт координаты только когда ты «В пути» — после «Выехал» и до «Завершить». "
+              "В остальное время они никуда не сохраняются.")
+
 WEEKDAY_NAMES = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
 
 
@@ -147,6 +152,7 @@ class Service:
             "is_my_trip": is_driver,
             "can_manage": is_driver or bool(me["is_admin"]),
             "finished": bool(trip and trip.get("finished_at")),
+            "tg_live": self.tg_live(driver["id"]) if is_driver else None,
             # карта видна, пока машина в пути: водителю, админу и тем, кто едет
             "live": bool(trip and status == "departed" and not trip.get("finished_at") and d == today()
                          and (is_driver or me["is_admin"] or my_booking)),
@@ -342,7 +348,10 @@ class Service:
             raise ApiError("Уже отмечено, что машина выехала")
         if trip["status"] == "cancelled":
             raise ApiError("Поездка отменена")
-        return await self.mark_departed(trip)
+        res = await self.mark_departed(trip)
+        if trip["driver_id"] == me["id"] and not self.tg_live(me["id"]):
+            await self.n.send(me["id"], "📍 " + LIVE_HOWTO, button=False)
+        return res
 
     async def mark_departed(self, trip: dict, notify: bool = True) -> dict:
         # прошлая незавершённая поездка этого водителя закрывается сама
@@ -383,6 +392,16 @@ class Service:
         return {"ok": True, "notified": sent}
 
     # ------------------------------------------------------------ live location
+    def note_live(self, driver_id: int, live_until: int) -> None:
+        """Запоминаем только факт трансляции (без координат)."""
+        self.db.run("INSERT INTO driver_live (user_id, live_until, seen_at) VALUES (?,?,?) ON CONFLICT (user_id) "
+                    "DO UPDATE SET live_until = excluded.live_until, seen_at = excluded.seen_at",
+                    driver_id, live_until, int(time.time()))
+
+    def tg_live(self, driver_id: int) -> bool:
+        row = self.db.one("SELECT live_until FROM driver_live WHERE user_id = ?", driver_id)
+        return bool(row and row["live_until"] > time.time())
+
     def save_location(self, driver_id: int, lat, lon, accuracy=None, heading=None, trip_id=None) -> dict:
         try:
             lat, lon = float(lat), float(lon)

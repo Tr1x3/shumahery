@@ -184,7 +184,8 @@ async def main():
     log.info("Бот @%s запущен", me.username)
     dp = build_dispatcher(db, svc, notifier)
     try:
-        await dp.start_polling(bot)
+        # edited_message нужен для трансляции геопозиции — её точки приходят правками сообщения
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         await runner.cleanup()
 
