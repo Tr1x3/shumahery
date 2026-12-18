@@ -430,3 +430,87 @@ async def test_telegram_live_location_only_in_trip(env):
     await call(10, "/api/trip/finish", {"date": d, "direction": "to"})
     await take(msg(53.3))
     assert db.one("SELECT COUNT(*) AS c FROM trip_location")["c"] == 0
+
+
+async def test_admin_full_access_and_tracking_off(tmp_path):
+    class N(Notifier):
+        def __init__(self):
+            self.msgs, self.docs = [], []
+
+        async def send(self, user_id, text, button=True):
+            self.msgs.append((user_id, text))
+            return True
+
+        async def send_document(self, user_id, data, filename, caption):
+            self.docs.append(user_id)
+            return True
+
+        async def send_bill(self, user_id, text, line_id, pay_url):
+            return True
+
+    db = DB(str(tmp_path / "adm.db"))
+    db.upsert_user(1, "Админ", None, is_admin=True)
+    for uid, name in ((10, "Арсен"), (11, "Алексей"), (20, "Паша")):
+        db.upsert_user(uid, name, None, status="active")
+    for uid in (10, 11):
+        db.run("UPDATE users SET is_driver = 1 WHERE id = ?", uid)
+        db.ensure_driver_settings(uid)
+    # обновление старой базы: колонки ещё нет — Алексею отслеживание выключается, Арсену нет
+    db.run("ALTER TABLE driver_settings DROP COLUMN tracking")
+    db._migrate()
+    assert {d["id"]: d["tracking"] for d in db.drivers()} == {10: 1, 11: 0}
+    n = N()
+    svc = Service(db, n)
+    admin, arsen, pasha = ({**db.user(i), "is_admin": int(i == 1)} for i in (1, 10, 20))
+    t = today().isoformat()
+    past = add_days(today(), -1)
+    while past.weekday() not in config.WORK_DAYS:
+        past = add_days(past, -1)
+    past = past.isoformat()
+    trip = lambda drv, d=t: {"driver_id": drv, "date": d, "direction": "to"}  # noqa: E731
+
+    # админ выезжает и завершает за водителя, водитель об этом узнаёт
+    await svc.book(admin, {**trip(10), "user_id": 20})
+    await svc.depart(admin, trip(10))
+    assert any(u == 10 and "ты выехал" in x for u, x in n.msgs)
+    with pytest.raises(Exception):
+        await svc.depart(pasha, trip(11))
+    # прошедшая поездка другого дня не закрывает ту, что сейчас в пути
+    await svc.book(admin, {**trip(10, past), "user_id": 20})
+    await svc.book(admin, {**trip(10, past), "user_id": 1})  # и себя задним числом
+    await svc.confirm(admin, {**trip(10, past), "happened": True})
+    assert db.find_trip(10, t, "to")["finished_at"] is None
+    assert db.find_trip(10, past, "to")["finished_at"]
+    b = next(p for p in db.passengers(db.find_trip(10, past, "to")["id"]) if p["user_id"] == 1)
+    await svc.unbook(admin, {"booking_id": b["booking_id"]})
+    await svc.finish(admin, trip(10))
+    assert db.find_trip(10, t, "to")["finished_at"]
+    await svc.cancel(admin, trip(11))
+    await svc.reopen(admin, trip(11))
+    assert db.find_trip(11, t, "to")["status"] == "open"
+
+    # расчёт, график и настройки любого водителя — админу можно, другим нельзя
+    svc.save_settings(admin, {"driver_id": 10, "car": "Синий Passat"})
+    assert db.ensure_driver_settings(10)["car"] == "Синий Passat"
+    assert svc.driver_overview(admin, {"driver_id": "10"})["settings"]["user_id"] == 10
+    for who in (arsen, pasha):
+        with pytest.raises(Exception):
+            svc.save_settings(who, {"driver_id": 11, "car": "x"})
+        with pytest.raises(Exception):
+            svc.driver_overview(who, {"driver_id": "11"})
+    res = await svc.calc_send(admin, {"driver_id": 10, "from": past, "to": t, "params": {}})
+    assert sorted(n.docs) == [1, 10] and db.one("SELECT driver_id FROM settlements")["driver_id"] == 10
+    line = db.one("SELECT id FROM settlement_lines WHERE settlement_id = ? AND user_id = 20", res["settlement_id"])
+    await svc.set_paid(admin, {"line_id": line["id"], "paid": True})
+    assert svc.bill_line(line["id"])["paid"] == 1
+
+    # у Алексея отслеживания нет: ни карты, ни сохранённых координат
+    await svc.depart(admin, trip(11))
+    view = next(x for x in svc.schedule(admin, today())["directions"][0]["trips"] if x["driver_id"] == 11)
+    assert view["status"] == "departed" and view["live"] is False and view["tracking"] is False
+    with pytest.raises(Exception):
+        svc.save_location(11, 53.9, 27.5)
+    await svc.admin_update(admin, {"id": 11, "tracking": True})
+    assert svc.save_location(11, 53.9, 27.5)["ok"]
+    await svc.admin_update(admin, {"id": 11, "tracking": False})
+    assert db.one("SELECT COUNT(*) c FROM trip_location")["c"] == 0

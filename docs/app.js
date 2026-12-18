@@ -274,11 +274,22 @@ function ticket(t, sch, dir) {
 }
 
 function driverControls(t, foot) {
-  if (t.is_my_trip && t.status === 'open' && t.date === S.me.today) foot.append(swipe('Свайпни — я выехал', () => depart(t)));
+  const other = !t.is_my_trip;  // админ управляет чужой машиной
+  const past = t.date < S.me.today;
+  if (other) foot.append(h('div', { class: 'muted xs' }, `Ты админ · действуешь за водителя: ${t.driver_name}`));
+  if (t.status === 'open' && t.date === S.me.today) {
+    foot.append(other
+      ? h('button', { class: 'btn dark', onclick: async () => { if (await confirmBox(`${t.driver_name}: отметить, что машина выехала? Всем придёт сообщение.`)) depart(t); } }, icon('arrow'), 'Отметить «Выехал»')
+      : swipe('Свайпни — я выехал', () => depart(t)));
+  }
+  if (past && t.status !== 'departed') {
+    const mark = (happened, text) => act(() => api('/api/trip/confirm', tripBody(t, { happened })), text);
+    foot.append(h('button', { class: 'btn', onclick: () => mark(true, 'Засчитано') }, icon('check'), 'Поездка была'));
+  }
   if (t.status === 'departed' && !t.finished && t.date === S.me.today) {
-    if (t.is_my_trip && t.tg_live) {
+    if (t.is_my_trip && t.tracking && t.tg_live) {
       foot.append(h('div', { class: 'note go' }, icon('pin'), h('span', {}, 'Трансляция из Telegram идёт — пассажиры видят машину, даже если свернёшь Telegram.')));
-    } else if (t.is_my_trip) {
+    } else if (t.is_my_trip && t.tracking) {
       foot.append(h('div', { class: 'note' }, icon('alert'), h('span', {},
         'Сейчас машину видно, только пока открыто приложение. Чтобы было видно и в фоне — один раз включи в чате с ботом: 📎 → Геопозиция → «Транслировать» → «Пока не выключу». Берём её только в пути.')));
       foot.append(h('div', { class: 'grid2' },
@@ -294,8 +305,8 @@ function driverControls(t, foot) {
   else tools.append(tool('clock', t.time ? 'Время' : 'Время', () => setTime(t), '', t.status === 'cancelled'));
   tools.append(tool('userPlus', 'Записать', () => addPassenger(t), '', t.free <= 0 || t.status === 'cancelled'));
   tools.append(tool('seat', `Мест: ${t.seats}`, () => setSeats(t)));
-  if (t.status === 'cancelled') tools.append(tool('undo', 'Еду', () => tripAction('/api/trip/reopen', t, 'Поездка снова в силе')));
-  else tools.append(tool('ban', 'Не еду', () => cancelTrip(t), 'danger', t.status === 'departed'));
+  if (t.status === 'cancelled') tools.append(tool('undo', other ? 'Едет' : 'Еду', () => tripAction('/api/trip/reopen', t, 'Поездка снова в силе')));
+  else tools.append(tool('ban', other ? 'Не едет' : 'Не еду', () => cancelTrip(t), 'danger', t.status === 'departed'));
   foot.append(tools);
 }
 
@@ -321,11 +332,11 @@ function book(t) { haptic('medium'); return act(() => api('/api/book', tripBody(
 async function unbook(t) { if (await confirmBox('Отменить бронь?')) act(() => api('/api/unbook', { booking_id: t.my_booking_id }), 'Бронь отменена'); }
 async function depart(t) {
   const r = await act(() => api('/api/trip/depart', tripBody(t)), (r) => `Отмечено. Уведомления: ${r.notified}`);
-  if (r && r.trip_id) Track.start(r.trip_id);  // геолокация включается только здесь — после «Выехал»
+  if (r && r.trip_id && t.is_my_trip && t.tracking) Track.start(r.trip_id);  // геолокация включается только здесь — после «Выехал»
 }
 async function finishTrip(t) {
-  if (!(await confirmBox('Завершить поездку? Геолокация выключится, пассажиры получат сообщение.'))) return;
-  Track.stop();
+  if (!(await confirmBox(`Завершить поездку?${t.tracking ? ' Геолокация выключится, пассажиры' : ' Пассажиры'} получат сообщение.`))) return;
+  if (t.is_my_trip) Track.stop();
   act(() => api('/api/trip/finish', tripBody(t)), (r) => `Поездка завершена. Сообщение получили: ${r.notified}`);
 }
 
@@ -481,7 +492,7 @@ function setSeats(t) {
 
 function cancelTrip(t) {
   const reason = h('input', { placeholder: 'Причина, если хочешь' });
-  const close = sheet('Не еду', `${dayWord(t.date)} · ${dirLabel(t.direction).toLowerCase()}. Записанным придёт сообщение.`, h('div', { class: 'stack' },
+  const close = sheet(t.is_my_trip ? 'Не еду' : `${t.driver_name} не едет`, `${dayWord(t.date)} · ${dirLabel(t.direction).toLowerCase()}. Записанным придёт сообщение.`, h('div', { class: 'stack' },
     reason,
     h('button', { class: 'btn danger', onclick: () => { close(); act(() => api('/api/trip/cancel', tripBody(t, { reason: reason.value })), 'Поездка отменена'); } }, 'Отменить поездку')));
 }
@@ -584,7 +595,11 @@ function payRow(l, withPeriod) {
   return h('div', { class: 'item' }, avatar(l.name, l.user_id ?? l.name),
     h('div', { class: 'grow' }, h('div', { class: 't' }, l.name),
       h('div', { class: 's' }, (withPeriod ? shortRange(l.date_from, l.date_to) + ' · ' : '') + money(l.cents))),
-    l.paid ? h('span', { class: 'pill go' }, icon('check'), 'оплатил') : h('span', { class: 'pill stop' }, 'не оплатил'));
+    l.paid ? h('span', { class: 'pill go' }, icon('check'), 'оплатил') : h('span', { class: 'pill stop' }, 'не оплатил'),
+    S.me.user.is_admin ? h('button', { class: 'btn small', onclick: async () => {
+      if (await confirmBox(l.paid ? `${l.name}: снять отметку об оплате?` : `${l.name}: отметить, что оплачено ${money(l.cents)}?`))
+        act(() => api('/api/driver/paid', { line_id: l.id, paid: !l.paid }), l.paid ? 'Отметка снята' : 'Отмечено');
+    } }, l.paid ? 'Снять' : 'Отметить') : null);
 }
 
 function payments(root, pm) {
@@ -726,8 +741,17 @@ function renameSelf() {
 
 // ───────────────────────────────────────────── вкладка «Водитель»
 async function renderDriver(root) {
-  const { settings: st, unconfirmed, presets, settlements } = await api('/api/driver');
+  const drivers = S.me.user.is_admin ? S.me.drivers : [];
+  const mine = !!S.me.user.is_driver;
+  if (!mine && !drivers.length) { root.append(pageTop('Водитель', 'Расчёт'), empty('car', 'Водителей пока нет. Назначь их во вкладке «Люди».')); return; }
+  if (!drivers.some((d) => d.id === S.drv)) S.drv = mine ? S.me.user.id : drivers[0].id;
+  const drv = S.drv;
+  const { settings: st, unconfirmed, presets, settlements } = await api('/api/driver?driver_id=' + drv);
   root.append(pageTop('Водитель', 'Расчёт'));
+  if (drivers.length > 1 || (drivers.length && !mine)) {
+    root.append(h('div', { class: 'seg two', style: { '--n': drivers.length } }, drivers.map((d) => h('button', {
+      class: d.id === drv ? 'on' : '', onclick: () => { haptic(); S.drv = d.id; S.calc = null; S.calcBody = null; render(); } }, d.name))));
+  }
 
   if (unconfirmed.length) {
     root.append(h('div', { class: 'note' }, icon('alert'), h('span', {}, 'Эти поездки без отметки «выехал». В расчёт попадут только те, что были.')));
@@ -755,7 +779,7 @@ async function renderDriver(root) {
     box.append(h('div', { class: 'grid3' }, field('Пробег, км', pv.distance), field('л/100 км', pv.rate), field(`${cur()} за л`, pv.price)),
       switchEl('Я тоже скидываюсь', 'Моя доля в каждой поездке', pv.driver_pays));
   }
-  const collect = () => { const params = {}; for (const [k, el] of Object.entries(pv)) params[k] = el.type === 'checkbox' ? el.checked : el.value; return { from: S.calcBody.from, to: S.calcBody.to, params }; };
+  const collect = () => { const params = {}; for (const [k, el] of Object.entries(pv)) params[k] = el.type === 'checkbox' ? el.checked : el.value; return { driver_id: drv, from: S.calcBody.from, to: S.calcBody.to, params }; };
 
   root.append(h('div', { class: 'card stack' },
     h('div', { class: 'seg two', style: { '--n': presets.length, margin: 0 } }, presets.map((p) => h('button', {
@@ -783,9 +807,9 @@ async function renderDriver(root) {
     });
   }
 
-  root.append(section('Мой график'));
+  root.append(section(drv === S.me.user.id ? 'Мой график' : 'График'));
   root.append(h('div', { class: 'note' }, icon('clock'), h('span', {}, 'Обычная неделя: в какие дни ты ездишь и во сколько. Отдельный день меняй прямо в поездке — «Не еду», «Еду», «Время».')));
-  const wk = await api('/api/driver/week');
+  const wk = await api('/api/driver/week?driver_id=' + drv);
   root.append(h('div', { class: 'list week' }, wk.days.map((d) => h('div', { class: 'item' },
     h('div', { class: 'wday' }, d.label.slice(0, 2)),
     h('div', { class: 'slots' }, Object.entries(wk.directions).map(([dir, label]) => {
@@ -811,6 +835,7 @@ async function renderDriver(root) {
     field('Номер', f.pay_number, 'Копируется одним нажатием'),
     field('Ссылка на оплату', f.pay_url, 'Если банк даёт такую. {amount} заменится суммой'),
     h('button', { class: 'btn primary', onclick: () => act(() => api('/api/driver/settings', {
+      driver_id: drv,
       car: f.car.value, seats: +f.seats.value, mode: f.mode.value, pay_how: f.pay_how.value, pay_number: f.pay_number.value, pay_url: f.pay_url.value,
     }).then(() => { S.calc = null; return loadMe(); }), 'Сохранено') }, 'Сохранить')));
 }
@@ -826,14 +851,14 @@ function editSlot(d, dir, label, s) {
     timeBox,
     h('button', { class: 'btn primary', onclick: () => {
       close();
-      act(() => api('/api/driver/week', { weekday: d.weekday, direction: dir, active: going.checked, time: going.checked ? input.value : '' }),
+      act(() => api('/api/driver/week', { driver_id: S.drv, weekday: d.weekday, direction: dir, active: going.checked, time: going.checked ? input.value : '' }),
         (r) => (r.kept ? `Сохранено. В ${r.kept} поездк. уже есть люди — их поменяй в самой поездке` : 'Сохранено'));
     } }, 'Сохранить')));
 }
 
 function calcReceipt(c, body) {
   const rows = c.people.map((p) => h('tr', {}, h('td', {}, p.name), h('td', { class: 'c' }, p.ride_count), h('td', {}, money(p.cents))));
-  rows.push(h('tr', { class: 'dim' }, h('td', {}, 'Твоя доля'), h('td', { class: 'c' }), h('td', {}, money(c.driver_cents))));
+  rows.push(h('tr', { class: 'dim' }, h('td', {}, S.drv === S.me.user.id ? 'Твоя доля' : 'Доля водителя'), h('td', { class: 'c' }), h('td', {}, money(c.driver_cents))));
   rows.push(h('tr', { class: 'total' }, h('td', {}, 'Всего'), h('td', { class: 'c' }, c.people.reduce((a, p) => a + p.ride_count, 0)), h('td', {}, money(c.total_cents))));
   return h('div', { class: 'receipt' },
     h('div', { class: 'row spread' }, h('b', {}, 'Расчёт'), h('span', { class: 'muted sm' }, shortRange(body.from, body.to))),
@@ -876,18 +901,22 @@ async function renderAdmin(root) {
 function userSheet(u, upd) {
   const name = h('input', { value: u.name, maxlength: 40 });
   const drv = h('input', { type: 'checkbox', checked: !!u.is_driver });
+  const track = h('input', { type: 'checkbox', checked: !!u.tracking });
+  const trackRow = switchEl('Отслеживание', 'Пассажиры видят машину на карте, пока она в пути', track);
+  const sync = () => { trackRow.style.display = drv.checked ? '' : 'none'; };
+  drv.addEventListener('change', sync); sync();
   const on = h('input', { type: 'checkbox', checked: u.status === 'active', disabled: !!u.is_admin });
   const close = sheet(u.name, u.username ? '@' + u.username : '', h('div', { class: 'stack' },
     field('Имя', name),
-    h('div', {}, switchEl('Водитель', 'Появится как машина в поездках', drv), switchEl('Доступ', 'Может открыть приложение', on)),
-    h('button', { class: 'btn primary', onclick: () => { close(); upd(u, { name: name.value, is_driver: drv.checked, status: on.checked ? 'active' : 'blocked' }, 'Сохранено'); } }, 'Сохранить')));
+    h('div', {}, switchEl('Водитель', 'Появится как машина в поездках', drv), trackRow, switchEl('Доступ', 'Может открыть приложение', on)),
+    h('button', { class: 'btn primary', onclick: () => { close(); upd(u, { name: name.value, is_driver: drv.checked, tracking: track.checked, status: on.checked ? 'active' : 'blocked' }, 'Сохранено'); } }, 'Сохранить')));
 }
 
 // ───────────────────────────────────────────── каркас
 const TABS = [
   { id: 'trips', icon: 'car', label: 'Поездки', show: () => true, fn: renderTrips },
   { id: 'cabinet', icon: 'user', label: 'Кабинет', show: () => true, fn: renderCabinet },
-  { id: 'driver', icon: 'receipt', label: 'Расчёт', show: () => S.me.user.is_driver, fn: renderDriver },
+  { id: 'driver', icon: 'receipt', label: 'Расчёт', show: () => S.me.user.is_driver || S.me.user.is_admin, fn: renderDriver },
   { id: 'admin', icon: 'users', label: 'Люди', show: () => S.me.user.is_admin, fn: renderAdmin },
 ];
 

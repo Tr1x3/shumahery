@@ -216,9 +216,9 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
         n = len(db.passengers(trip["id"]))
         await message.answer(f"✅ Выехал {direction_label(direction).lower()}. Пассажиров: {n}. "
                              f"Уведомления получили: {res['notified']}. Хорошей дороги!\n\n"
-                             + ("📍 Трансляция геопозиции идёт — пассажиры видят машину, Telegram можно сворачивать."
+                             + ("" if not svc.tracking(user["id"]) else "📍 Трансляция геопозиции идёт — пассажиры видят машину, Telegram можно сворачивать."
                                 if svc.tg_live(user["id"]) else "📍 " + LIVE_HOWTO),
-                             reply_markup=notifier.app_button("🗺 Открыть карту"))
+                             reply_markup=notifier.app_button("🗺 Открыть карту" if svc.tracking(user["id"]) else "🚗 Открыть поездки"))
 
     @r.message(F.text == BTN_FINISH)
     async def finish(message: Message):
@@ -231,8 +231,9 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
             return await message.answer("Сейчас нет поездки в пути. Сначала «🚗 Выехал».")
         res = await svc.finish_trip(trip)
         await message.answer(f"🏁 Поездка завершена ({direction_label(trip['direction']).lower()}). "
-                             f"Геолокация больше не показывается. Сообщение получили: {res['notified']}.\n"
-                             "Если включал трансляцию геопозиции — её можно остановить в чате.")
+                             f"Сообщение получили: {res['notified']}."
+                             + ("\nГеолокация больше не показывается. Если включал трансляцию — её можно остановить в чате."
+                                if svc.tracking(user["id"]) else ""))
 
     async def take_location(message: Message):
         user = active(message)
@@ -240,6 +241,10 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
         if not user or not user["is_driver"] or not loc:
             return
         first = not message.edit_date
+        if not svc.tracking(user["id"]):
+            if first:
+                await message.answer("Отслеживание для тебя выключено — геопозицию не сохраняю.")
+            return
         if loc.live_period:
             start = int(message.date.timestamp())
             until = 2**31 - 1 if loc.live_period >= FOREVER else start + loc.live_period
@@ -261,6 +266,8 @@ def build_router(db: DB, svc: Service, notifier: BotNotifier) -> Router:
         user = active(message)
         if not user or not user["is_driver"]:
             return await message.answer("Это для водителей.")
+        if not svc.tracking(user["id"]):
+            return await message.answer("Отслеживание для тебя выключено — ничего включать не нужно.")
         state = "✅ Сейчас трансляция включена." if svc.tg_live(user["id"]) else "⚪️ Сейчас трансляция выключена."
         await message.answer(f"{state}\n\n{LIVE_HOWTO}")
 

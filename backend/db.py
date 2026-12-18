@@ -1,6 +1,9 @@
 import datetime
+import logging
 import sqlite3
 import time
+
+log = logging.getLogger("db")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -122,6 +125,16 @@ class DB:
         cols = {r["name"] for r in self.all("PRAGMA table_info(settlement_lines)")}
         if "claimed_at" not in cols:  # пассажир нажал «Я оплатил», водитель ещё не подтвердил
             self.run("ALTER TABLE settlement_lines ADD COLUMN claimed_at INTEGER")
+        cols = {r["name"] for r in self.all("PRAGMA table_info(driver_settings)")}
+        if "tracking" not in cols:  # показывать ли машину на карте; переключает админ
+            self.run("ALTER TABLE driver_settings ADD COLUMN tracking INTEGER NOT NULL DEFAULT 1")
+            # один раз при обновлении: Алексею (Лёше) отслеживание не нужно
+            for u in self.all("SELECT u.id, u.name, d.mode FROM users u JOIN driver_settings d ON d.user_id = u.id "
+                              "WHERE u.is_driver = 1"):
+                name = u["name"].lower().replace("ё", "е")
+                if u["mode"] == "fuel" or name.startswith(("алексей", "леша", "леха", "alex", "aleks", "lesha", "lyosha")):
+                    self.set_tracking(u["id"], False)
+                    log.info("Отслеживание выключено для водителя: %s", u["name"])
 
     # --- low level ---
     def all(self, sql: str, *args) -> list[dict]:
@@ -164,13 +177,20 @@ class DB:
 
     def drivers(self) -> list[dict]:
         return self.all(
-            "SELECT u.*, d.seats, d.car, d.mode FROM users u JOIN driver_settings d ON d.user_id = u.id "
+            "SELECT u.*, d.seats, d.car, d.mode, d.tracking FROM users u JOIN driver_settings d ON d.user_id = u.id "
             "WHERE u.is_driver = 1 AND u.status = 'active' ORDER BY u.name"
         )
 
     def ensure_driver_settings(self, uid: int) -> dict:
         self.run("INSERT OR IGNORE INTO driver_settings (user_id) VALUES (?)", uid)
         return self.one("SELECT * FROM driver_settings WHERE user_id = ?", uid)
+
+    def set_tracking(self, uid: int, on: bool) -> None:
+        self.ensure_driver_settings(uid)
+        self.run("UPDATE driver_settings SET tracking = ? WHERE user_id = ?", int(on), uid)
+        if not on:  # уже сохранённое местоположение тоже убираем
+            self.run("DELETE FROM trip_location WHERE trip_id IN (SELECT id FROM trips WHERE driver_id = ?)", uid)
+            self.run("DELETE FROM driver_live WHERE user_id = ?", uid)
 
     # --- trips ---
     def trip(self, trip_id: int) -> dict | None:
