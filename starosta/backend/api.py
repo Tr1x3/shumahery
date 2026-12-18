@@ -5,7 +5,7 @@ from aiohttp import web
 
 import config
 from auth import display_name, validate_init_data
-from journal import Journal, JournalError, parse_date, parse_month, today
+from journal import Journal, JournalError, parse_date, parse_month, parse_sheet, today
 
 log = logging.getLogger("api")
 
@@ -72,11 +72,12 @@ def create_app(journal: Journal, notifier: Notifier) -> web.Application:
 
     async def day(request):
         d = parse_date(request.query.get("date") or today().isoformat())
-        return web.json_response({**j.day(d), "week": j.week(d)})
+        sheet = parse_sheet(request.query.get("sheet"))
+        return web.json_response({**j.day(sheet, d), "week": j.week(sheet, d)})
 
     async def day_hours(request):
         b = await body(request)
-        return ok(hours=j.set_day_hours(parse_date(b.get("date")), b.get("hours")))
+        return ok(hours=j.set_day_hours(parse_sheet(b.get("sheet")), parse_date(b.get("date")), b.get("hours")))
 
     async def mark(request):
         j.set_mark(request["me"]["id"], await body(request))
@@ -84,11 +85,11 @@ def create_app(journal: Journal, notifier: Notifier) -> web.Application:
 
     async def unmark(request):
         b = await body(request)
-        j.clear_mark(b.get("student_id"), parse_date(b.get("date")))
+        j.clear_mark(parse_sheet(b.get("sheet")), b.get("student_id"), parse_date(b.get("date")))
         return ok()
 
     async def month(request):
-        return web.json_response(j.month(*parse_month(request.query.get("month") or today().isoformat()[:7])))
+        return web.json_response(j.month(parse_sheet(request.query.get("sheet")), *parse_month(request.query.get("month") or today().isoformat()[:7])))
 
     async def export(request):
         b = await body(request)

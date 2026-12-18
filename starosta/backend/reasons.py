@@ -7,12 +7,21 @@ REASONS = [
     {"key": "statement", "label": "Заявление", "xl": "70AD47", "ui": "#6fb24a", "excused": True, "legend": "зеленый - заявление"},
     {"key": "military", "label": "Военкомат", "xl": "FFC000", "ui": "#f2b705", "excused": True, "legend": "желтый - военкомат"},
     {"key": "building", "label": "Первый корпус", "xl": "A5A5A5", "ui": "#a5a5a5", "excused": True, "legend": "серый - первый корпус"},
-    # «Не знаю» пока причина не выяснена: в итоговой таблице считается неуважительной
-    {"key": "unknown", "label": "Не знаю", "xl": "7030A0", "ui": "#9b5de5", "excused": False, "legend": "фиолетовый - не знаю"},
+    # «Не знаю» — причина не выяснена: не уважительная и не неуважительная, считается отдельно
+    {"key": "unknown", "label": "Не знаю", "xl": "7030A0", "ui": "#9b5de5", "excused": None, "legend": "фиолетовый - не знаю"},
 ]
-BY_KEY = {r["key"]: r for r in REASONS}
 DEFAULT = "unknown"
 
+# Два независимых отчёта. В итоговом важны только «Ув» и «Н/у», поэтому причины там проще.
+FINAL_REASONS = [
+    {"key": "excused", "label": "Уважительная", "ui": "#6fb24a", "excused": True},
+    {"key": "unexcused", "label": "Неуважительная", "ui": "#e5484d", "excused": False},
+    next(r for r in REASONS if r["key"] == DEFAULT),
+]
+SHEETS = {"color": REASONS, "final": FINAL_REASONS}
+BY_KEY = {r["key"]: r for r in REASONS + FINAL_REASONS}
 
-def excused(key: str) -> bool:
+
+def excused(key: str) -> bool | None:
+    """True — уважительная, False — неуважительная, None — не знаем."""
     return BY_KEY.get(key, BY_KEY[DEFAULT])["excused"]

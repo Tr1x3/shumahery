@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import config
 from db import DB
-from reasons import BY_KEY, REASONS, excused
+from reasons import SHEETS, excused
 
 MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август",
           "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
@@ -33,6 +33,13 @@ def parse_date(value) -> date:
         return date.fromisoformat(str(value))
     except ValueError:
         raise JournalError("Неверная дата") from None
+
+
+def parse_sheet(value) -> str:
+    sheet = value or "color"
+    if sheet not in SHEETS:
+        raise JournalError("Неизвестный отчёт")
+    return sheet
 
 
 def parse_month(value) -> tuple[int, int]:
@@ -197,68 +204,70 @@ class Journal:
         return names
 
     # ───────────────────────────── часы дня
-    def day_hours(self, d: date) -> int:
-        row = self.db.one("SELECT hours FROM day_hours WHERE date = ?", d.isoformat())
+    def day_hours(self, sheet: str, d: date) -> int:
+        row = self.db.one("SELECT hours FROM day_hours WHERE sheet = ? AND date = ?", sheet, d.isoformat())
         if row:
             return row["hours"]
-        return int(self.db.get(f"wd{d.weekday()}", str(WEEKDAY_HOURS[d.weekday()])))
+        wd = d.weekday()
+        return int(self.db.get(f"{sheet}:wd{wd}", self.db.get(f"wd{wd}", str(WEEKDAY_HOURS[wd]))))
 
-    def set_day_hours(self, d: date, hours) -> int:
+    def set_day_hours(self, sheet: str, d: date, hours) -> int:
         hours = int(hours)
         if not 0 <= hours <= MAX_HOURS:
             raise JournalError(f"Часов в день — от 0 до {MAX_HOURS}")
-        old = self.day_hours(d)
-        self.db.run("INSERT INTO day_hours (date, hours) VALUES (?, ?) ON CONFLICT(date) DO UPDATE SET hours = excluded.hours",
-                    d.isoformat(), hours)
-        self.db.put(f"wd{d.weekday()}", hours)  # следующий такой же день недели начнётся с этого числа
+        old = self.day_hours(sheet, d)
+        self.db.run("INSERT INTO day_hours (sheet, date, hours) VALUES (?, ?, ?) "
+                    "ON CONFLICT(sheet, date) DO UPDATE SET hours = excluded.hours", sheet, d.isoformat(), hours)
+        self.db.put(f"{sheet}:wd{d.weekday()}", hours)  # следующий такой же день недели начнётся с этого числа
         if hours:  # кто отсутствовал весь день — отсутствовал весь день и с новым числом часов
-            self.db.run("UPDATE marks SET hours = ? WHERE date = ? AND hours = ?", hours, d.isoformat(), old)
-            self.db.run("UPDATE marks SET hours = ? WHERE date = ? AND hours > ?", hours, d.isoformat(), hours)
+            self.db.run("UPDATE marks SET hours = ? WHERE sheet = ? AND date = ? AND hours = ?", hours, sheet, d.isoformat(), old)
+            self.db.run("UPDATE marks SET hours = ? WHERE sheet = ? AND date = ? AND hours > ?", hours, sheet, d.isoformat(), hours)
         return hours
 
     # ───────────────────────────── отметки
-    def day(self, d: date) -> dict:
+    def day(self, sheet: str, d: date) -> dict:
         marks = {m["student_id"]: m for m in self.db.q(
-            "SELECT student_id, hours, reason, comment FROM marks WHERE date = ?", d.isoformat())}
+            "SELECT student_id, hours, reason, comment FROM marks WHERE sheet = ? AND date = ?", sheet, d.isoformat())}
         students = [{"id": s["id"], "name": s["name"], "mark": marks.get(s["id"])}
                     for s in self.students(set(marks))]
-        return {"date": d.isoformat(), "hours": self.day_hours(d), "students": students}
+        return {"date": d.isoformat(), "sheet": sheet, "hours": self.day_hours(sheet, d), "students": students}
 
     def set_mark(self, by: int, body: dict) -> None:
+        sheet = parse_sheet(body.get("sheet"))
         student = self._student(body.get("student_id"))
         d = parse_date(body.get("date"))
         hours = int(body.get("hours") or 0)
         if hours <= 0:
-            return self.clear_mark(student["id"], d)
+            return self.clear_mark(sheet, student["id"], d)
         if hours > MAX_HOURS:
             raise JournalError(f"Не больше {MAX_HOURS} часов в день")
         reason = body.get("reason") or "unknown"
-        if reason not in BY_KEY:
+        if reason not in {r["key"] for r in SHEETS[sheet]}:
             raise JournalError("Неизвестная причина")
         comment = clean_name(body.get("comment", ""))[:120]
         self.db.run(
-            "INSERT INTO marks (student_id, date, hours, reason, comment, updated_by, updated_at) VALUES (?,?,?,?,?,?,?) "
-            "ON CONFLICT(student_id, date) DO UPDATE SET hours=excluded.hours, reason=excluded.reason, "
+            "INSERT INTO marks (sheet, student_id, date, hours, reason, comment, updated_by, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(sheet, student_id, date) DO UPDATE SET hours=excluded.hours, reason=excluded.reason, "
             "comment=excluded.comment, updated_by=excluded.updated_by, updated_at=excluded.updated_at",
-            student["id"], d.isoformat(), hours, reason, comment, by, int(time.time()))
+            sheet, student["id"], d.isoformat(), hours, reason, comment, by, int(time.time()))
 
-    def clear_mark(self, sid, d: date) -> None:
-        self.db.run("DELETE FROM marks WHERE student_id = ? AND date = ?", int(sid), d.isoformat())
+    def clear_mark(self, sheet: str, sid, d: date) -> None:
+        self.db.run("DELETE FROM marks WHERE sheet = ? AND student_id = ? AND date = ?", sheet, int(sid), d.isoformat())
 
-    def week(self, d: date) -> list[dict]:
+    def week(self, sheet: str, d: date) -> list[dict]:
         """Пн–сб недели с датой d: сколько отсутствовало в каждый день."""
         monday = d - timedelta(days=d.weekday())
         days = [monday + timedelta(days=i) for i in range(6)]
         counts = {r["date"]: r["n"] for r in self.db.q(
-            "SELECT date, COUNT(*) n FROM marks WHERE date BETWEEN ? AND ? GROUP BY date",
-            days[0].isoformat(), days[-1].isoformat())}
+            "SELECT date, COUNT(*) n FROM marks WHERE sheet = ? AND date BETWEEN ? AND ? GROUP BY date",
+            sheet, days[0].isoformat(), days[-1].isoformat())}
         return [{"date": x.isoformat(), "absent": counts.get(x.isoformat(), 0)} for x in days]
 
-    def month(self, year: int, month: int) -> dict:
+    def month(self, sheet: str, year: int, month: int) -> dict:
         n = calendar.monthrange(year, month)[1]
         first, last = date(year, month, 1), date(year, month, n)
-        rows = self.db.q("SELECT student_id, date, hours, reason, comment FROM marks WHERE date BETWEEN ? AND ?",
-                         first.isoformat(), last.isoformat())
+        rows = self.db.q("SELECT student_id, date, hours, reason, comment FROM marks WHERE sheet = ? AND date BETWEEN ? AND ?",
+                         sheet, first.isoformat(), last.isoformat())
         by_student: dict[int, dict] = {}
         for r in rows:
             by_student.setdefault(r["student_id"], {})[int(r["date"][8:])] = {
@@ -267,21 +276,23 @@ class Journal:
         for s in self.students(set(by_student)):
             marks = by_student.get(s["id"], {})
             total = sum(m["h"] for m in marks.values())
-            unexcused = sum(m["h"] for m in marks.values() if not excused(m["r"]))
-            unknown = sum(m["h"] for m in marks.values() if m["r"] == "unknown")
+            unexcused = sum(m["h"] for m in marks.values() if excused(m["r"]) is False)
+            unknown = sum(m["h"] for m in marks.values() if excused(m["r"]) is None)
             students.append({"id": s["id"], "name": s["name"], "marks": marks,
-                             "total": total, "unexcused": unexcused, "unknown": unknown})
+                             "total": total, "unexcused": unexcused, "unknown": unknown,
+                             "excused": total - unexcused - unknown})
         return {
             "month": f"{year:04d}-{month:02d}", "title": f"{MONTHS[month - 1]} {year}", "days": n,
             "first_weekday": first.weekday(), "students": students,
             "total": sum(s["total"] for s in students),
+            "excused": sum(s["excused"] for s in students),
             "unexcused": sum(s["unexcused"] for s in students),
             "unknown": sum(s["unknown"] for s in students),
         }
 
     def export(self, year: int, month: int, kind: str) -> tuple[bytes, str]:
         from excel import build
-        data = self.month(year, month)
+        data = self.month(kind, year, month)
         if not data["students"]:
             raise JournalError("В списке группы пока никого нет")
         group = self.group()
@@ -291,5 +302,6 @@ class Journal:
         return content, filename
 
     @staticmethod
-    def reasons() -> list[dict]:
-        return [{"key": r["key"], "label": r["label"], "color": r["ui"], "excused": r["excused"]} for r in REASONS]
+    def reasons() -> dict[str, list[dict]]:
+        return {sheet: [{"key": r["key"], "label": r["label"], "color": r["ui"]} for r in items]
+                for sheet, items in SHEETS.items()}

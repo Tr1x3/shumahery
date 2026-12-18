@@ -56,15 +56,15 @@ def test_students_sorted_and_deduplicated(j):
 def test_day_hours_default_and_remembered(j):
     from datetime import date
     mon, sat = date(2026, 12, 14), date(2026, 12, 19)
-    assert j.day_hours(mon) == 8 and j.day_hours(sat) == 4
+    assert j.day_hours("color", mon) == 8 and j.day_hours("color", sat) == 4
     j.add_students(NAMES)
     sid = j.students()[0]["id"]
     j.set_mark(1, {"student_id": sid, "date": "2026-12-14", "hours": 8, "reason": "skip"})
-    j.set_day_hours(mon, 6)  # отсутствовал весь день — и при 6 часах весь день
-    assert j.day(mon)["students"][0]["mark"]["hours"] == 6
-    assert j.day_hours(date(2026, 12, 21)) == 6  # следующий понедельник начинается с 6
+    j.set_day_hours("color", mon, 6)  # отсутствовал весь день — и при 6 часах весь день
+    assert j.day("color", mon)["students"][0]["mark"]["hours"] == 6
+    assert j.day_hours("color", date(2026, 12, 21)) == 6  # следующий понедельник начинается с 6
     with pytest.raises(JournalError):
-        j.set_day_hours(mon, 20)
+        j.set_day_hours("color", mon, 20)
 
 
 def test_marks_month_totals(j):
@@ -74,12 +74,12 @@ def test_marks_month_totals(j):
     j.set_mark(1, {"student_id": a, "date": "2026-12-02", "hours": 6, "reason": "sick"})
     j.set_mark(1, {"student_id": b, "date": "2026-12-03", "hours": 4, "reason": "unknown"})
     j.set_mark(1, {"student_id": b, "date": "2026-12-04", "hours": 5, "reason": "statement"})
-    m = j.month(2026, 12)
+    m = j.month("color", 2026, 12)
     sa = next(s for s in m["students"] if s["id"] == a)
     assert sa["total"] == 14 and sa["unexcused"] == 8 and sa["marks"][1]["c"] == "2 трпо"
-    assert m["total"] == 23 and m["unexcused"] == 12 and m["unknown"] == 4
+    assert m["total"] == 23 and m["unexcused"] == 8 and m["unknown"] == 4 and m["excused"] == 11
     j.set_mark(1, {"student_id": a, "date": "2026-12-01", "hours": 0})  # 0 часов — был
-    assert 1 not in next(s for s in j.month(2026, 12)["students"] if s["id"] == a)["marks"]
+    assert 1 not in next(s for s in j.month("color", 2026, 12)["students"] if s["id"] == a)["marks"]
     with pytest.raises(JournalError):
         j.set_mark(1, {"student_id": a, "date": "2026-12-01", "hours": 4, "reason": "nope"})
 
@@ -90,8 +90,8 @@ def test_removed_student_stays_in_old_month(j):
     j.set_mark(1, {"student_id": sid, "date": "2026-11-10", "hours": 8, "reason": "skip"})
     j.remove_student(sid)
     assert sid not in [s["id"] for s in j.students()]
-    assert sid in [s["id"] for s in j.month(2026, 11)["students"]]
-    assert sid not in [s["id"] for s in j.month(2026, 12)["students"]]
+    assert sid in [s["id"] for s in j.month("color", 2026, 11)["students"]]
+    assert sid not in [s["id"] for s in j.month("color", 2026, 12)["students"]]
 
 
 def test_invites(j):
@@ -121,7 +121,7 @@ def _students(j):
     j.set_mark(1, {"student_id": ids[0], "date": "2026-12-01", "hours": 7, "reason": "sick"})
     j.set_mark(1, {"student_id": ids[0], "date": "2026-12-02", "hours": 8, "reason": "skip", "comment": "2 трпо"})
     j.set_mark(1, {"student_id": ids[1], "date": "2026-12-05", "hours": 4, "reason": "unknown"})
-    return j.month(2026, 12)["students"]
+    return j.month("color", 2026, 12)["students"]
 
 
 def test_excel_color_layout(j):
@@ -135,7 +135,7 @@ def test_excel_color_layout(j):
     assert ws["D5"].value == 8 and ws["D5"].fill.fgColor.rgb == "FFC00000" and "2 трпо" in ws["D5"].comment.text
     assert ws["AI5"].value == 8 and ws["AJ5"].value == "=SUM(C5:AG5)" and ws["AH5"].value == "=AJ5-AI5"
     assert ws["H6"].fill.fgColor.rgb == "FF262626"  # 6 декабря — воскресенье
-    assert ws["G6"].value == 4 and ws["AI6"].value == 4  # «не знаю» считается н/у
+    assert ws["G6"].value == 4 and ws["AI6"].value is None and ws["AH6"].value == "=AJ6-AI6-4"  # «не знаю» — ни ув, ни н/у
     assert ws["B9"].value == "Итого" and ws["AJ9"].value == "=SUM(AJ5:AJ8)"
     assert ws["B10"].value == "фиолетовый - не знаю" and ws["B11"].value == "красный - прогул"
     assert ws.page_setup.orientation == "landscape"
@@ -175,7 +175,7 @@ async def test_api_flow(tmp_path):
         assert (await client.get("/api/me")).status == 401
         assert (await call(5, "/api/me", expect=403))["id"] == 5
         me = await call(1, "/api/me")
-        assert me["admin"] and len(me["reasons"]) == 6
+        assert me["admin"] and len(me["reasons"]["color"]) == 6 and len(me["reasons"]["final"]) == 3
         await call(1, "/api/students/add", {"names": "\n".join(NAMES)})
         day = await call(1, "/api/day?date=2026-12-16")
         assert day["hours"] == 8 and len(day["students"]) == 4 and len(day["week"]) == 6
@@ -208,3 +208,55 @@ async def test_api_flow(tmp_path):
         await call(1, "/api/day?date=вчера", expect=400)
     finally:
         await client.close()
+
+
+def test_two_reports_are_independent(j):
+    from datetime import date
+    j.add_students(NAMES)
+    sid, d = j.students()[0]["id"], date(2026, 12, 14)
+    j.set_mark(1, {"sheet": "color", "student_id": sid, "date": "2026-12-14", "hours": 8, "reason": "sick"})
+    assert j.month("final", 2026, 12)["total"] == 0
+    j.set_mark(1, {"sheet": "final", "student_id": sid, "date": "2026-12-14", "hours": 2, "reason": "unexcused"})
+    j.set_day_hours("color", d, 6)
+    assert j.day("color", d)["students"][0]["mark"]["hours"] == 6
+    assert j.day("final", d)["students"][0]["mark"]["hours"] == 2 and j.day_hours("final", d) == 8
+    j.clear_mark("color", sid, d)
+    assert j.month("color", 2026, 12)["total"] == 0 and j.month("final", 2026, 12)["unexcused"] == 2
+    ws = load_workbook(io.BytesIO(j.export(2026, 12, "final")[0])).active
+    assert ws["P5"].value == 2 and ws["AI5"].value == 2
+    for bad in ({"sheet": "final", "reason": "sick"}, {"sheet": "nope", "reason": "unknown"}):
+        with pytest.raises(JournalError):
+            j.set_mark(1, {**bad, "student_id": sid, "date": "2026-12-14", "hours": 2})
+
+
+def test_old_database_is_copied_into_both_reports(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    c = sqlite3.connect(path)
+    c.executescript("""
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE students (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
+        CREATE TABLE day_hours (date TEXT PRIMARY KEY, hours INTEGER NOT NULL);
+        CREATE TABLE marks (student_id INTEGER NOT NULL REFERENCES students(id), date TEXT NOT NULL,
+            hours INTEGER NOT NULL, reason TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '',
+            updated_by INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY (student_id, date));
+        CREATE INDEX marks_date ON marks(date);
+        INSERT INTO settings VALUES ('wd0', '7');
+        INSERT INTO students VALUES (1, 'Петров Пётр', 1, 0);
+        INSERT INTO day_hours VALUES ('2026-12-15', 5);
+        INSERT INTO marks VALUES (1, '2026-12-14', 7, 'skip', '2 трпо', 1, 0), (1, '2026-12-15', 5, 'sick', '', 1, 0),
+                                 (1, '2026-12-16', 4, 'unknown', '', 1, 0);
+    """)
+    c.commit()
+    c.close()
+    for _ in range(2):  # второй запуск ничего не дублирует
+        j = Journal(DB(path))
+        for sheet in ("color", "final"):
+            m = j.month(sheet, 2026, 12)
+            assert (m["total"], m["excused"], m["unexcused"], m["unknown"]) == (16, 5, 7, 4)
+            assert m["students"][0]["marks"][14]["c"] == "2 трпо"
+        j.db.conn.close()
+    from datetime import date
+    j = Journal(DB(path))
+    assert j.day_hours("final", date(2026, 12, 15)) == 5 and j.day_hours("color", date(2026, 12, 21)) == 7

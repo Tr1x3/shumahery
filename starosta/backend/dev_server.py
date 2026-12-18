@@ -56,6 +56,7 @@ def seed(j: Journal):
         if d.weekday() == 6:
             continue
         j.set_mark(1, {"student_id": ids[who], "date": d.isoformat(), "hours": hours, "reason": reason, "comment": comment})
+    j.set_mark(1, {"sheet": "final", "student_id": ids[1], "date": t.isoformat(), "hours": 6, "reason": "excused"})
 
 
 def main():

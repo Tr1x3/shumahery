@@ -6,7 +6,7 @@ const params = new URLSearchParams(location.search);
 const DEV_USER = params.get('dev');
 const inTelegram = () => !!(tg && tg.initData);
 
-const S = { me: null, tab: 'day', date: null, month: null, dayData: null, monthData: null };
+const S = { sheet: localStorage.getItem('sheet') === 'final' ? 'final' : 'color', me: null, tab: 'day', date: null, month: null, dayData: null, monthData: null };
 
 // ───────────────────────────────────────────── иконки
 const ICONS = {
@@ -68,7 +68,9 @@ const plural = (n, one, few, many) => { const a = n % 10, b = n % 100; return a 
 const hoursText = (n) => `${n} ${plural(n, 'час', 'часа', 'часов')}`;
 const people = (n) => `${n} ${plural(n, 'человек', 'человека', 'человек')}`;
 const shortName = (full) => full.split(' ').slice(0, 2).join(' ');
-const reason = (key) => S.me.reasons.find((r) => r.key === key) || S.me.reasons[S.me.reasons.length - 1];
+const reasons = () => S.me.reasons[S.sheet];
+const reason = (key) => reasons().find((r) => r.key === key) || reasons()[reasons().length - 1];
+const SHEETS = { color: 'Рабочий', final: 'Итоговый' };
 const haptic = (t = 'light') => { try { tg.HapticFeedback.impactOccurred(t); } catch (_) {} };
 const buzz = (t = 'success') => { try { tg.HapticFeedback.notificationOccurred(t); } catch (_) {} };
 const dayTitle = (s) => { const d = asDate(s); return `${WD_FULL[d.getDay()]}, ${d.getDate()} ${MON_GEN[d.getMonth()]}`; };
@@ -134,12 +136,20 @@ const section = (text, right) => h('div', { class: 'section' }, h('span', {}, te
 const dot = (color) => h('span', { class: 'dot', style: { background: color } });
 const iconBtn = (name, label, onclick) => h('button', { class: 'iconbtn', 'aria-label': label, onclick }, icon(name));
 
+// Два отчёта ведутся отдельно: у каждого свои отметки и часы
+const sheetSwitch = () => h('div', { class: 'seg', role: 'group', 'aria-label': 'Отчёт' }, Object.entries(SHEETS).map(([key, label]) =>
+  h('button', { class: S.sheet === key ? 'on' : '', 'aria-pressed': String(S.sheet === key), onclick: () => {
+    if (S.sheet === key) return;
+    S.sheet = key; localStorage.setItem('sheet', key); haptic(); render();
+  } }, label)));
+
 // ───────────────────────────────────────────── вкладка «День»
 async function renderDay(root) {
-  const data = S.dayData = await api('/api/day?date=' + S.date);
+  const data = S.dayData = await api(`/api/day?sheet=${S.sheet}&date=${S.date}`);
   const picker = h('input', { type: 'date', class: 'hidden-picker', value: S.date, onchange: (e) => { if (e.target.value) { S.date = e.target.value; render(); } } });
   const title = h('button', { class: 'titlebtn', onclick: () => { try { picker.showPicker(); } catch (_) { picker.click(); } } }, dayTitle(S.date));
   root.append(h('header', { class: 'top' }, h('div', { class: 'grow' }, h('div', { class: 'kicker' }, `Группа ${S.me.group}`), title, picker)));
+  root.append(sheetSwitch());
 
   const tip = homeTip();
   if (tip) root.append(tip);
@@ -162,7 +172,7 @@ async function renderDay(root) {
 
   const absent = data.students.filter((s) => s.mark);
   const sum = absent.reduce((a, s) => a + s.mark.hours, 0);
-  const step = (delta) => act(() => api('/api/day/hours', { date: S.date, hours: Math.max(0, Math.min(12, data.hours + delta)) }));
+  const step = (delta) => act(() => api('/api/day/hours', { sheet: S.sheet, date: S.date, hours: Math.max(0, Math.min(12, data.hours + delta)) }));
   root.append(h('div', { class: 'bar' },
     h('div', { class: 'grow' },
       h('div', { class: 'k' }, 'Часов в этот день'),
@@ -192,17 +202,17 @@ function markSheet(student, date, dayHours) {
   const paintQuick = () => quick.replaceChildren(...[...new Set([dayHours, 2, 4, 6].filter((x) => x > 0))].map((x) =>
     h('button', { class: 'chip' + (x === hours ? ' on' : ''), onclick: () => setHours(x) }, x === dayHours ? `Весь день · ${x}` : `${x} ч`)));
   paintQuick();
-  const reasons = h('div', { class: 'reasons' });
-  const paintReasons = () => reasons.replaceChildren(...S.me.reasons.map((r) => h('button', {
+  const reasonBox = h('div', { class: 'reasons' });
+  const paintReasons = () => reasonBox.replaceChildren(...reasons().map((r) => h('button', {
     class: 'reason' + (why === r.key ? ' on' : ''), style: { '--c': r.color }, onclick: () => { why = r.key; haptic(); paintReasons(); },
   }, dot(r.color), h('span', {}, r.label))));
   paintReasons();
   const comment = h('input', { class: 'input', type: 'text', maxlength: 120, placeholder: 'Комментарий, например: 2 трпо', value: (m && m.comment) || '' });
   const save = async () => {
-    const res = await act(() => api('/api/mark', { student_id: student.id, date, hours, reason: why || 'unknown', comment: comment.value }));
+    const res = await act(() => api('/api/mark', { sheet: S.sheet, student_id: student.id, date, hours, reason: why || 'unknown', comment: comment.value }));
     if (res) { buzz(); close(); }
   };
-  const close = sheet(student.name, dayShort(date),
+  const close = sheet(student.name, `${dayShort(date)} · ${SHEETS[S.sheet].toLowerCase()} отчёт`,
     h('div', { class: 'stack' },
       h('div', { class: 'label' }, 'Пропустил'),
       h('div', { class: 'bigstep' },
@@ -210,31 +220,30 @@ function markSheet(student, date, dayHours) {
         h('div', {}, hv, h('span', {}, 'ч')),
         h('button', { 'aria-label': 'Больше', onclick: () => setHours(hours + 1) }, icon('plus'))),
       quick,
-      h('div', { class: 'label' }, 'Причина'), reasons,
+      h('div', { class: 'label' }, 'Причина'), reasonBox,
       comment,
       h('button', { class: 'btn primary', onclick: save }, m ? 'Сохранить' : 'Отметить отсутствие'),
-      m ? h('button', { class: 'btn ghost', onclick: async () => { if (await act(() => api('/api/mark/clear', { student_id: student.id, date }), 'Отметка снята') !== null) close(); } }, 'Был на занятиях') : null));
+      m ? h('button', { class: 'btn ghost', onclick: async () => { if (await act(() => api('/api/mark/clear', { sheet: S.sheet, student_id: student.id, date }), 'Отметка снята') !== null) close(); } }, 'Был на занятиях') : null));
 }
 
 // ───────────────────────────────────────────── вкладка «Месяц»
 async function renderMonth(root) {
-  const data = S.monthData = await api('/api/month?month=' + S.month);
+  const data = S.monthData = await api(`/api/month?sheet=${S.sheet}&month=${S.month}`);
   root.append(pageTop(`Группа ${S.me.group}`, data.title, h('div', { class: 'pair' },
     iconBtn('left', 'Прошлый месяц', () => { S.month = addMonths(S.month, -1); haptic(); render(); }),
     iconBtn('right', 'Следующий месяц', () => { S.month = addMonths(S.month, 1); haptic(); render(); }))));
 
+  root.append(sheetSwitch());
   root.append(h('div', { class: 'stats' },
     h('div', {}, h('b', {}, data.total), h('span', {}, 'часов пропущено')),
-    h('div', {}, h('b', {}, data.total - data.unexcused), h('span', {}, 'уважительных')),
+    h('div', {}, h('b', {}, data.excused), h('span', {}, 'уважительных')),
     h('div', {}, h('b', { class: data.unexcused ? 'red' : '' }, data.unexcused), h('span', {}, 'неуважительных'))));
 
   const exp = (kind) => act(() => api('/api/export', { month: S.month, kind }), 'Файл отправлен в чат с ботом');
   root.append(h('div', { class: 'card export' },
-    h('div', { class: 'grid2' },
-      h('button', { class: 'btn', onclick: () => exp('color') }, icon('grid'), 'Рабочая'),
-      h('button', { class: 'btn', onclick: () => exp('final') }, icon('file'), 'Итоговая')),
+    h('button', { class: 'btn', onclick: () => exp(S.sheet) }, icon(S.sheet === 'color' ? 'grid' : 'file'), `${SHEETS[S.sheet]} отчёт в Excel`),
     h('div', { class: 'muted' }, data.unknown
-      ? h('span', { class: 'warn' }, dot(reason('unknown').color), `${hoursText(data.unknown)} без причины — в итоговой пойдут как неуважительные`)
+      ? h('span', { class: 'warn' }, dot(reason('unknown').color), `Ещё ${hoursText(data.unknown)} «не знаю» — они только в общей сумме`)
       : 'Таблица Excel придёт файлом в чат с ботом')));
 
   if (!data.students.length) { root.append(h('div', { class: 'empty' }, icon('month'), h('b', {}, 'Пока пусто'), h('p', {}, 'Добавь список группы во вкладке «Группа».'))); return; }
@@ -260,7 +269,7 @@ function studentSheet(s) {
       const m = s.marks[d], r = reason(m.r);
       return h('button', { class: 'row absent', style: { '--c': r.color }, onclick: async () => {
         closeSheet && closeSheet();
-        const day = await api('/api/day?date=' + date(d)).catch(() => null);
+        const day = await api(`/api/day?sheet=${S.sheet}&date=${date(d)}`).catch(() => null);
         markSheet({ id: s.id, name: s.name, mark: { hours: m.h, reason: m.r, comment: m.c } }, date(d), day ? day.hours : m.h);
       } }, h('div', { class: 'grow' }, h('div', { class: 't' }, dayShort(date(d))), h('div', { class: 's' }, r.label + (m.c ? ' · ' + m.c : ''))),
       h('span', { class: 'hrs' }, m.h, h('small', {}, 'ч')));

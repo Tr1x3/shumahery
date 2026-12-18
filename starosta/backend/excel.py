@@ -2,6 +2,7 @@
 
 color — рабочая: клетки окрашены по причине, комментарии в примечаниях, воскресенья тёмные, внизу легенда.
 final — итоговая: только часы, субботы чуть серые; «Н/у» посчитан, «Ув» и «Всего» — формулами.
+У каждой свои отметки. Часы «не знаю» есть только во «Всего».
 """
 import calendar
 import io
@@ -76,7 +77,7 @@ def build(kind: str, year: int, month: int, group: str, students: list[dict]) ->
         r = 4 + n
         ws.cell(r, 1, n).alignment = Alignment(horizontal="center", vertical="center")
         ws.cell(r, 2, s["name"]).alignment = MIDDLE
-        unexcused = 0
+        unexcused = unknown = 0
         for d in range(1, 32):
             c = ws.cell(r, DAY0 + d - 1)
             c.alignment = Alignment(horizontal="center", vertical="center")
@@ -85,8 +86,10 @@ def build(kind: str, year: int, month: int, group: str, students: list[dict]) ->
             m = s["marks"].get(d) or s["marks"].get(str(d))
             if m:
                 c.value = m["h"]
-                if not excused(m["r"]):
+                if excused(m["r"]) is False:
                     unexcused += m["h"]
+                elif excused(m["r"]) is None:
+                    unknown += m["h"]
                 if color:
                     c.fill = fill(BY_KEY.get(m["r"], BY_KEY["unknown"])["xl"])
                     if m.get("c"):
@@ -97,7 +100,8 @@ def build(kind: str, year: int, month: int, group: str, students: list[dict]) ->
                 c.fill = SUNDAY
             elif not color and weekday[d] == 5:
                 c.fill = SATURDAY
-        ws.cell(r, AH, f"=AJ{r}-AI{r}")
+        # «не знаю» входит только во «Всего»: ни в «Ув», ни в «Н/у»
+        ws.cell(r, AH, f"=AJ{r}-AI{r}" + (f"-{unknown}" if unknown else ""))
         if unexcused:
             ws.cell(r, AI, unexcused)
         ws.cell(r, AJ, f"=SUM(C{r}:AG{r})")
